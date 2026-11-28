@@ -14,7 +14,7 @@ intents.voice_states = True
 # CONFIGURATION DES IDS DE SALONS (À remplacer par les vôtres)
 # ----------------------------------------------------
 ID_SALON_LOGS_QUETES = 1571163591690817647  # Salon où s'annoncent les réussites de quêtes
-ID_SALON_BOUTIQUE = 1571278306655867081   # Salon réservé uniquement à la boutique
+ID_SALON_BOUTIQUE = 1571278306655867081    # Salon réservé uniquement à la boutique
 
 class MarcoBot(commands.Bot):
     def __init__(self):
@@ -282,7 +282,7 @@ class PanneauBoutiqueView(discord.ui.View):
     async def open_boutique(self, interaction: discord.Interaction, button: discord.ui.Button):
         solde_user = self.bot_instance.user_money.get(interaction.user.id, 0)
         embed = discord.Embed(
-            title="🏪 Boutique des Accessoires & Récompenses",
+            title="🛒 Catalogue de la Boutique",
             description=f"💰 Ton solde actuel : **{solde_user} pièces d'or**\nClique sur un bouton vert ci-dessous pour acheter !",
             color=discord.Color.purple()
         )
@@ -767,7 +767,7 @@ async def panneau_boutique(interaction: discord.Interaction):
         return
 
     embed = discord.Embed(
-        title="🏪 Boutique des Accessoires & Récompenses",
+        title="🛒 Catalogue de la Boutique",
         description="Dépense tes pièces d'or pour obtenir des rôles exclusifs (temporaires ou permanents), des coffres d'or et des objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
         color=discord.Color.gold()
     )
@@ -914,7 +914,6 @@ async def promo_boutique(
         )
         return
 
-    # Calcul de la date d'expiration si une durée est indiquée
     expiration = None
     texte_duree = "durée illimitée"
     if duree_valeur is not None:
