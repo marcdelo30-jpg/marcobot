@@ -11,21 +11,16 @@ intents.message_content = True
 intents.members = True
 intents.voice_states = True
 
-# ----------------------------------------------------
-# CONFIGURATION DES IDS DE SALONS
-# ----------------------------------------------------
-ID_SALON_LOGS_QUETES = 1570182850056294471  # Salon où s'annoncent les réussites de quêtes
-ID_SALON_BOUTIQUE = 1571278306655867081     # Salon réservé uniquement à la boutique
 
 class MarcoBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=intents)
-        
+
         self.quetes_list = [
             {
                 "id": "quete_chat_base",
-                "titre": "💬 Participer au chat", 
-                "description": "Envoyer 5 messages dans les salons du serveur.", 
+                "titre": "💬 Participer au chat",
+                "description": "Envoyer 5 messages dans les salons du serveur.",
                 "recompense_or": 50,
                 "objectif_messages": 5,
                 "cooldown_heures": 24,
@@ -34,15 +29,15 @@ class MarcoBot(commands.Bot):
             },
             {
                 "id": "quete_vocal_base",
-                "titre": "🎮 Session Vocale", 
-                "description": "Rejoindre un salon vocal du serveur.", 
+                "titre": "🎮 Session Vocale",
+                "description": "Rejoindre un salon vocal du serveur.",
                 "recompense_or": 100,
                 "cooldown_heures": 24,
                 "role_mention": None,
                 "type": "vocal"
             }
         ]
-        
+
         self.quiz_list = [
             {
                 "question": "Quel est le langage principal utilisé pour coder marcobot ?",
@@ -53,32 +48,32 @@ class MarcoBot(commands.Bot):
 
         self.cartes_list = [
             {
-                "nom": "Pikachu", 
-                "rarete": "Commun", 
+                "nom": "Pikachu",
+                "rarete": "Commun",
                 "description": "Une souris électrique pleine d'énergie.",
                 "image": "https://images.unsplash.com/photo-1613771404784-3a5686aa2be3?w=500"
             },
             {
-                "nom": "Bulbizarre", 
-                "rarete": "Commun", 
+                "nom": "Bulbizarre",
+                "rarete": "Commun",
                 "description": "Il a une graine plantée sur son dos.",
                 "image": "https://images.unsplash.com/photo-1642055698714-3d4411fb26fc?w=500"
             },
             {
-                "nom": "Dracaufeu", 
-                "rarete": "Légendaire", 
+                "nom": "Dracaufeu",
+                "rarete": "Légendaire",
                 "description": "Un dragon de feu surpuissant et redouté.",
                 "image": "https://images.unsplash.com/photo-1607604276583-eef5d076aa5f?w=500"
             },
             {
-                "nom": "Mewtwo", 
-                "rarete": "Épique", 
+                "nom": "Mewtwo",
+                "rarete": "Épique",
                 "description": "Un Pokémon créé par manipulation génétique.",
                 "image": "https://images.unsplash.com/photo-1563089145-599997674d42?w=500"
             },
             {
-                "nom": "Arcanin", 
-                "rarete": "Rare", 
+                "nom": "Arcanin",
+                "rarete": "Rare",
                 "description": "Un Pokémon chien majestueux et très rapide.",
                 "image": "https://images.unsplash.com/photo-1543466835-00a7907e9de1?w=500"
             }
@@ -86,8 +81,8 @@ class MarcoBot(commands.Bot):
 
         self.boutique_list = [
             {
-                "nom": "Badge VIP Collector", 
-                "description": "Un objet collector prestigieux dans ton inventaire.", 
+                "nom": "Badge VIP Collector",
+                "description": "Un objet collector prestigieux dans ton inventaire.",
                 "prix": 250,
                 "promo_pourcent": 0,
                 "promo_expiration": None,
@@ -104,26 +99,24 @@ class MarcoBot(commands.Bot):
         self.dernier_tirage = {}
         self.user_money = {}
         self.dernier_work = {}
-        
+
         self.dernieres_quetes = {}
         self.progression_messages = {}
         self.verrou_quetes = set()
 
+        # Configuré dynamiquement par chaque admin via /definir_salon_quetes
+        self.salons_logs_serveurs = {}
+
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
         self.verifier_expirations.start()
-        
-        GUILD_ID = discord.Object(id=1359606058922017001)
-        self.tree.copy_global_to(guild=GUILD_ID)
-        await self.tree.sync(guild=GUILD_ID)
-        print("Commandes, vues persistantes et tâches synchronisées avec succès !")
+        print("Vues persistantes et tâches démarrées. Utilisez /sync_serveur sur chaque serveur pour activer les commandes.")
 
     @tasks.loop(minutes=1)
     async def verifier_expirations(self):
         """Vérifie chaque minute les rôles temporaires expirés ET les promotions expirées."""
         maintenant = datetime.now()
 
-        # 1. Vérification des rôles temporaires
         a_conserver = []
         for item in self.roles_temporaires:
             if maintenant >= item["expiration"]:
@@ -141,7 +134,6 @@ class MarcoBot(commands.Bot):
                 a_conserver.append(item)
         self.roles_temporaires = a_conserver
 
-        # 2. Vérification des promotions de la boutique (remet le prix initial à la fin du temps)
         for article in self.boutique_list:
             exp_promo = article.get("promo_expiration")
             if article.get("promo_pourcent", 0) > 0 and exp_promo and maintenant >= exp_promo:
@@ -158,14 +150,12 @@ class MarcoBot(commands.Bot):
 # ==========================================
 
 def verifier_promo_article(article):
-    """Réinitialise la promo si la date d'expiration est dépassée."""
     exp = article.get("promo_expiration")
     if article.get("promo_pourcent", 0) > 0 and exp and datetime.now() >= exp:
         article["promo_pourcent"] = 0
         article["promo_expiration"] = None
 
 def calculer_prix_final(article):
-    """Calcule le prix réduit pendant la promo (ex: 100 avec 50% -> enlève 50 -> reste 50)."""
     verifier_promo_article(article)
     prix_base = article["prix"]
     promo = article.get("promo_pourcent", 0)
@@ -191,7 +181,6 @@ def formater_temps_restant(expiration):
     return f"{max(1, minutes)}m"
 
 def est_quete_validee(bot_instance, user_id, quete):
-    """Vérifie si l'utilisateur a déjà validé cette quête."""
     cle = (user_id, quete["id"])
     if cle in bot_instance.verrou_quetes:
         return True
@@ -247,7 +236,7 @@ class AchatBoutiqueView(discord.ui.View):
             type_rec = article.get("type_recompense", "objet")
             details_rec = ""
 
-            if type_rec in ["role_illimite", "role_limite"] and article.get("role_id"):
+            if type_rec in ["role_illimite", "role_limite"] and article.get("role_id") and interaction.guild:
                 role = interaction.guild.get_role(article["role_id"])
                 if role:
                     try:
@@ -352,14 +341,58 @@ bot = MarcoBot()
 
 @bot.event
 async def on_ready():
-    print(f"Connecté en tant que {bot.user} (ID: {bot.user.id})")
+    print(f"Connecté en tant que {bot.user} (ID: {bot.user.id}) sur {len(bot.guilds)} serveur(s).")
 
 
 def get_log_channel(guild, fallback_channel=None):
-    channel = guild.get_channel(ID_SALON_LOGS_QUETES)
-    if channel:
-        return channel
-    return fallback_channel
+    salon_id = bot.salons_logs_serveurs.get(guild.id)
+    if salon_id:
+        channel = guild.get_channel(salon_id)
+        if channel:
+            return channel
+    if fallback_channel:
+        return fallback_channel
+    if guild.system_channel and guild.system_channel.permissions_for(guild.me).send_messages:
+        return guild.system_channel
+    for channel in guild.text_channels:
+        if channel.permissions_for(guild.me).send_messages:
+            return channel
+    return None
+
+
+# ==========================================
+# 0. CONFIGURATION PAR SERVEUR (SANS ID EN DUR)
+# ==========================================
+
+@bot.tree.command(name="sync_serveur", description="[Admin] Synchroniser les commandes uniquement sur ce serveur.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def sync_serveur(interaction: discord.Interaction):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    bot.tree.copy_global_to(guild=interaction.guild)
+    synced = await bot.tree.sync(guild=interaction.guild)
+    await interaction.followup.send(
+        f"✅ **{len(synced)} commande(s)** synchronisées uniquement sur **{interaction.guild.name}** !",
+        ephemeral=True
+    )
+
+@bot.tree.command(name="definir_salon_quetes", description="[Admin] Choisir le salon d'annonces de quêtes de ce serveur.")
+@app_commands.describe(salon="Salon texte pour les réussites de quêtes")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def definir_salon_quetes(interaction: discord.Interaction, salon: discord.TextChannel):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+    bot.salons_logs_serveurs[interaction.guild.id] = salon.id
+    await interaction.response.send_message(
+        f"✅ Salon des quêtes configuré sur {salon.mention} pour **{interaction.guild.name}**.",
+        ephemeral=True
+    )
 
 
 # ==========================================
@@ -391,9 +424,10 @@ async def on_message(message):
 
                 try:
                     target_channel = get_log_channel(message.guild, message.channel)
-                    await target_channel.send(
-                        f"🎉 Bravo {message.author.mention} ! Tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
-                    )
+                    if target_channel:
+                        await target_channel.send(
+                            f"🎉 Bravo {message.author.mention} ! Tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
+                        )
                 finally:
                     bot.verrou_quetes.discard(cle_suivi)
             break
@@ -425,13 +459,7 @@ async def on_voice_state_update(member, before, after):
                 bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
 
                 try:
-                    target_channel = get_log_channel(after.channel.guild, after.channel.guild.system_channel)
-                    if not target_channel:
-                        for channel in after.channel.guild.text_channels:
-                            if channel.permissions_for(after.channel.guild.me).send_messages:
-                                target_channel = channel
-                                break
-
+                    target_channel = get_log_channel(after.channel.guild)
                     if target_channel:
                         await target_channel.send(
                             f"🎙️ Bravo {member.mention} ! En rejoignant le salon vocal **{after.channel.name}**, tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
@@ -453,10 +481,10 @@ class DynamicQueteView(discord.ui.View):
         for index, quete in enumerate(self.bot_instance.quetes_list):
             est_faite = est_quete_validee(self.bot_instance, user_id, quete)
             label_texte = "✅ Déjà accomplie" if est_faite else f"📜 {quete['titre']}"
-            
+
             button = discord.ui.Button(
-                label=label_texte, 
-                style=discord.ButtonStyle.secondary if est_faite else discord.ButtonStyle.blurple, 
+                label=label_texte,
+                style=discord.ButtonStyle.secondary if est_faite else discord.ButtonStyle.blurple,
                 disabled=est_faite,
                 custom_id=f"quete_info_{quete['id']}"
             )
@@ -471,7 +499,7 @@ class DynamicQueteView(discord.ui.View):
 
             quete = self.bot_instance.quetes_list[index]
             await interaction.response.send_message(
-                f"ℹ️ **{quete['titre']}**\n{quete['description']}\nObjectif : accomplis cette action sur le serveur pour recevoir ta récompense automatiquement !", 
+                f"ℹ️ **{quete['titre']}**\n{quete['description']}\nObjectif : accomplis cette action sur le serveur pour recevoir ta récompense automatiquement !",
                 ephemeral=True
             )
         return button_callback
@@ -484,7 +512,7 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
         description="Accomplis les objectifs ci-dessous pour gagner de l'or automatiquement !",
         color=discord.Color.gold()
     )
-    
+
     content_text = f"{role_a_mentionner.mention} 📢 **Nouvelles quêtes disponibles !**" if role_a_mentionner else None
     allowed = discord.AllowedMentions(roles=True, everyone=True)
 
@@ -494,19 +522,19 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
     else:
         for i, q in enumerate(bot.quetes_list, start=1):
             embed.add_field(
-                name=f"Quête #{i} : {q['titre']}", 
-                value=f"**Objectif :** {q['description']}\n**Récompense :** {q['recompense_or']} pièces d'or\n**Type :** {q.get('type', 'chat').upper()}", 
+                name=f"Quête #{i} : {q['titre']}",
+                value=f"**Objectif :** {q['description']}\n**Récompense :** {q['recompense_or']} pièces d'or\n**Type :** {q.get('type', 'chat').upper()}",
                 inline=False
             )
-        
+
         view = DynamicQueteView(bot, interaction.user.id)
         await interaction.response.send_message(content=content_text, embed=embed, view=view, allowed_mentions=allowed)
 
 @bot.tree.command(name="ajouter_quete", description="[Admin] Ajouter une quête (chat ou vocal).")
 @app_commands.describe(
-    titre="Titre", 
-    description="Description", 
-    recompense_or="Pièces d'or", 
+    titre="Titre",
+    description="Description",
+    recompense_or="Pièces d'or",
     type_quete="Choisis entre 'chat' ou 'vocal'",
     objectif_messages="Nombre de messages requis (si quête chat, défaut: 5)",
     renouvelable_24h="True = renouvelable toutes les 24h, False = 1 seule fois par membre",
@@ -519,26 +547,26 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def ajouter_quete(
-    interaction: discord.Interaction, 
-    titre: str, 
-    description: str, 
-    recompense_or: int, 
-    type_quete: str = "chat", 
+    interaction: discord.Interaction,
+    titre: str,
+    description: str,
+    recompense_or: int,
+    type_quete: str = "chat",
     objectif_messages: int = 5,
     renouvelable_24h: bool = True,
     role_a_mentionner: discord.Role = None
 ):
     bot.quetes_list.append({
         "id": str(uuid.uuid4())[:8],
-        "titre": titre, 
-        "description": description, 
-        "recompense_or": recompense_or, 
+        "titre": titre,
+        "description": description,
+        "recompense_or": recompense_or,
         "objectif_messages": max(1, objectif_messages),
         "cooldown_heures": 24 if renouvelable_24h else 0,
         "role_mention": role_a_mentionner,
         "type": type_quete
     })
-    
+
     mode = "renouvelable toutes les 24h" if renouvelable_24h else "unique (1 seule fois par membre)"
     await interaction.response.send_message(f"✅ Quête **{titre}** ({type_quete}, {mode}) ajoutée avec succès !", ephemeral=True)
 
@@ -582,7 +610,7 @@ class QuizView(discord.ui.View):
                 for child in self.children:
                     child.disabled = True
                 await interaction.response.edit_message(
-                    content=f"🎉 Bravo {interaction.user.mention} ! C'était la bonne réponse (**{self.bonne_reponse}**) !", 
+                    content=f"🎉 Bravo {interaction.user.mention} ! C'était la bonne réponse (**{self.bonne_reponse}**) !",
                     view=self
                 )
             else:
@@ -685,7 +713,7 @@ async def top_or(interaction: discord.Interaction):
     medailles = ["🥇", "🥈", "🥉"]
 
     for rang, (user_id, montant) in enumerate(classement, start=1):
-        membre = interaction.guild.get_member(user_id)
+        membre = interaction.guild.get_member(user_id) if interaction.guild else None
         nom_affiche = membre.display_name if membre else f"Utilisateur ({user_id})"
         icone = medailles[rang - 1] if rang <= 3 else f"**#{rang}**"
         embed.add_field(name=f"{icone} — {nom_affiche}", value=f"🪙 **{montant} pièces d'or**", inline=False)
@@ -774,7 +802,7 @@ async def pile_ou_face(interaction: discord.Interaction, choix: str, mise: int):
     else:
         bot.user_money[user_id] -= mise
         embed = discord.Embed(title="😢 Perdu...", description=f"C'était **{resultat}**... Tu perds -{mise} pièces.", color=discord.Color.red())
-    
+
     await interaction.response.send_message(embed=embed)
 
 
@@ -786,17 +814,13 @@ async def pile_ou_face(interaction: discord.Interaction, choix: str, mise: int):
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def panneau_boutique(interaction: discord.Interaction):
-    if interaction.channel_id != ID_SALON_BOUTIQUE:
-        await interaction.response.send_message(f"❌ Utilise cette commande dans le salon dédié : <#{ID_SALON_BOUTIQUE}>", ephemeral=True)
-        return
-
     embed = discord.Embed(
         title="🛒 Catalogue de la Boutique",
         description="Dépense tes pièces d'or pour obtenir des rôles exclusifs (temporaires ou permanents), des coffres d'or et des objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
         color=discord.Color.gold()
     )
     await interaction.channel.send(embed=embed, view=PanneauBoutiqueView(bot))
-    await interaction.response.send_message("✅ Panneau permanent de la boutique installé !", ephemeral=True)
+    await interaction.response.send_message("✅ Panneau permanent de la boutique installé dans ce salon !", ephemeral=True)
 
 
 @bot.tree.command(name="ajouter_objet_boutique", description="[Admin] Créer un objet, sa récompense et sa durée au choix.")
@@ -851,7 +875,7 @@ async def ajouter_objet_boutique(
         if not duree_valeur or duree_valeur <= 0:
             await interaction.response.send_message("❌ Tu dois indiquer un nombre dans `duree_valeur` supérieur à 0 !", ephemeral=True)
             return
-        
+
         if unite_duree == "minutes":
             duree_totale_minutes = duree_valeur
             duree_affichage = f"{duree_valeur} minute(s)"
