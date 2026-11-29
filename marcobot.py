@@ -3,6 +3,7 @@ from discord.ext import commands, tasks
 from discord import app_commands
 import os
 import random
+import uuid
 from datetime import datetime, timedelta
 
 intents = discord.Intents.default()
@@ -14,7 +15,7 @@ intents.voice_states = True
 # CONFIGURATION DES IDS DE SALONS (À remplacer par les vôtres)
 # ----------------------------------------------------
 ID_SALON_LOGS_QUETES = 1570182850056294471  # Salon où s'annoncent les réussites de quêtes
-ID_SALON_BOUTIQUE = 1571278306655867081    # Salon réservé uniquement à la boutique
+ID_SALON_BOUTIQUE = 1571278306655867081     # Salon réservé uniquement à la boutique
 
 class MarcoBot(commands.Bot):
     def __init__(self):
@@ -22,6 +23,7 @@ class MarcoBot(commands.Bot):
         
         self.quetes_list = [
             {
+                "id": "quete_chat_base",
                 "titre": "💬 Participer au chat", 
                 "description": "Envoyer 5 messages dans les salons du serveur.", 
                 "recompense_or": 50,
@@ -31,6 +33,7 @@ class MarcoBot(commands.Bot):
                 "type": "chat"
             },
             {
+                "id": "quete_vocal_base",
                 "titre": "🎮 Session Vocale", 
                 "description": "Rejoindre un salon vocal du serveur.", 
                 "recompense_or": 100,
@@ -101,8 +104,11 @@ class MarcoBot(commands.Bot):
         self.dernier_tirage = {}
         self.user_money = {}
         self.dernier_work = {}
+        
+        # Suivi par (user_id, quete_id) pour garantir un seul message par quête accomplie
         self.dernieres_quetes = {}
         self.progression_messages = {}
+        self.verrou_quetes = set()
 
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
@@ -183,6 +189,20 @@ def formater_temps_restant(expiration):
         return f"{heures}h {minutes}m"
     return f"{max(1, minutes)}m"
 
+def est_quete_validee(bot_instance, user_id, quete):
+    """Vérifie si l'utilisateur a déjà validé cette quête (unique ou en cooldown)."""
+    cle = (user_id, quete["id"])
+    if cle in bot_instance.verrou_quetes:
+        return True
+    if cle in bot_instance.dernieres_quetes:
+        cooldown_h = quete.get("cooldown_heures", 24)
+        # Si cooldown_h <= 0, la quête ne peut être faite qu'une seule fois à vie
+        if cooldown_h <= 0:
+            return True
+        if datetime.now() < bot_instance.dernieres_quetes[cle] + timedelta(hours=cooldown_h):
+            return True
+    return False
+
 
 # ==========================================
 # VUES DE LA BOUTIQUE & ACHAT
@@ -227,7 +247,6 @@ class AchatBoutiqueView(discord.ui.View):
             type_rec = article.get("type_recompense", "objet")
             details_rec = ""
 
-            # 1. Rôle à durée illimitée ou limitée
             if type_rec in ["role_illimite", "role_limite"] and article.get("role_id"):
                 role = interaction.guild.get_role(article["role_id"])
                 if role:
@@ -249,13 +268,11 @@ class AchatBoutiqueView(discord.ui.View):
                     except discord.Forbidden:
                         details_rec = f"\n⚠️ Le bot n'a pas la permission de donner le rôle **{role.name}** (place le rôle du bot tout en haut)."
 
-            # 2. Bonus d'or
             elif type_rec == "or":
                 gain_bonus = article.get("bonus_or", 0)
                 self.bot_instance.user_money[user_id] += gain_bonus
                 details_rec = f"\n💰 Tu as reçu un coffre contenant **{gain_bonus} pièces d'or** !"
 
-            # 3. Ajout dans l'inventaire
             if user_id not in self.bot_instance.user_inventories:
                 self.bot_instance.user_inventories[user_id] = []
 
@@ -345,49 +362,47 @@ def get_log_channel(guild, fallback_channel=None):
 
 
 # ==========================================
-# 0A. ÉCOUTEUR DE MESSAGES (QUÊTE CHAT)
+# 0A. ÉCOUTEUR DE MESSAGES (QUÊTE CHAT - 1 SEUL MESSAGE PAR QUÊTE)
 # ==========================================
 @bot.event
 async def on_message(message):
-    if message.author.bot:
+    if message.author.bot or not message.guild:
         return
 
     user_id = message.author.id
 
-    for index_quete, quete in enumerate(bot.quetes_list):
+    for quete in bot.quetes_list:
         if quete.get("type") == "chat":
-            maintenant = datetime.now()
-            cooldown = timedelta(hours=quete.get("cooldown_heures", 24))
-            cle_suivi = (user_id, index_quete)
+            if est_quete_validee(bot, user_id, quete):
+                continue
 
-            if cle_suivi in bot.dernieres_quetes:
-                if maintenant < bot.dernieres_quetes[cle_suivi] + cooldown:
-                    continue
-
-            if user_id not in bot.progression_messages:
-                bot.progression_messages[user_id] = 0
-            
-            bot.progression_messages[user_id] += 1
+            cle_suivi = (user_id, quete["id"])
+            bot.progression_messages[cle_suivi] = bot.progression_messages.get(cle_suivi, 0) + 1
             objectif = quete.get("objectif_messages", 5)
 
-            if bot.progression_messages[user_id] >= objectif:
-                bot.dernieres_quetes[cle_suivi] = maintenant
-                bot.progression_messages[user_id] = 0
+            if bot.progression_messages[cle_suivi] >= objectif:
+                # Verrouillage immédiat AVANT l'envoi du message pour empêcher tout doublon
+                bot.verrou_quetes.add(cle_suivi)
+                bot.dernieres_quetes[cle_suivi] = datetime.now()
+                bot.progression_messages[cle_suivi] = 0
 
                 recompense = quete["recompense_or"]
                 bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
 
-                target_channel = get_log_channel(message.guild, message.channel)
-                await target_channel.send(
-                    f"🎉 Bravo {message.author.mention} ! Tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
-                )
+                try:
+                    target_channel = get_log_channel(message.guild, message.channel)
+                    await target_channel.send(
+                        f"🎉 Bravo {message.author.mention} ! Tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
+                    )
+                finally:
+                    bot.verrou_quetes.discard(cle_suivi)
             break
 
     await bot.process_commands(message)
 
 
 # ==========================================
-# 0B. ÉCOUTEUR VOCAL (QUÊTE VOCAL)
+# 0B. ÉCOUTEUR VOCAL (QUÊTE VOCAL - 1 SEUL MESSAGE PAR QUÊTE)
 # ==========================================
 @bot.event
 async def on_voice_state_update(member, before, after):
@@ -396,32 +411,34 @@ async def on_voice_state_update(member, before, after):
 
     if before.channel is None and after.channel is not None:
         user_id = member.id
-        maintenant = datetime.now()
 
-        for index_quete, quete in enumerate(bot.quetes_list):
+        for quete in bot.quetes_list:
             if quete.get("type") == "vocal":
-                cooldown = timedelta(hours=quete.get("cooldown_heures", 24))
-                cle_suivi = (user_id, index_quete)
+                if est_quete_validee(bot, user_id, quete):
+                    continue
 
-                if cle_suivi in bot.dernieres_quetes:
-                    if maintenant < bot.dernieres_quetes[cle_suivi] + cooldown:
-                        continue
+                cle_suivi = (user_id, quete["id"])
+                # Verrouillage immédiat AVANT l'envoi du message pour empêcher tout doublon
+                bot.verrou_quetes.add(cle_suivi)
+                bot.dernieres_quetes[cle_suivi] = datetime.now()
 
-                bot.dernieres_quetes[cle_suivi] = maintenant
                 recompense = quete["recompense_or"]
                 bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
 
-                target_channel = get_log_channel(after.channel.guild, after.channel.guild.system_channel)
-                if not target_channel:
-                    for channel in after.channel.guild.text_channels:
-                        if channel.permissions_for(after.channel.guild.me).send_messages:
-                            target_channel = channel
-                            break
+                try:
+                    target_channel = get_log_channel(after.channel.guild, after.channel.guild.system_channel)
+                    if not target_channel:
+                        for channel in after.channel.guild.text_channels:
+                            if channel.permissions_for(after.channel.guild.me).send_messages:
+                                target_channel = channel
+                                break
 
-                if target_channel:
-                    await target_channel.send(
-                        f"🎙️ Bravo {member.mention} ! En rejoignant le salon vocal **{after.channel.name}**, tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
-                    )
+                    if target_channel:
+                        await target_channel.send(
+                            f"🎙️ Bravo {member.mention} ! En rejoignant le salon vocal **{after.channel.name}**, tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
+                        )
+                finally:
+                    bot.verrou_quetes.discard(cle_suivi)
                 break
 
 
@@ -435,22 +452,14 @@ class DynamicQueteView(discord.ui.View):
         self.bot_instance = bot_instance
 
         for index, quete in enumerate(self.bot_instance.quetes_list):
-            cle_suivi = (user_id, index)
-            maintenant = datetime.now()
-            cooldown = timedelta(hours=quete.get("cooldown_heures", 24))
-            
-            est_en_cooldown = False
-            if cle_suivi in self.bot_instance.dernieres_quetes:
-                if maintenant < self.bot_instance.dernieres_quetes[cle_suivi] + cooldown:
-                    est_en_cooldown = True
-
-            label_texte = "✅ Déjà accomplie" if est_en_cooldown else f"📜 {quete['titre']}"
+            est_faite = est_quete_validee(self.bot_instance, user_id, quete)
+            label_texte = "✅ Déjà accomplie" if est_faite else f"📜 {quete['titre']}"
             
             button = discord.ui.Button(
                 label=label_texte, 
-                style=discord.ButtonStyle.secondary if est_en_cooldown else discord.ButtonStyle.blurple, 
-                disabled=est_en_cooldown,
-                custom_id=f"quete_info_{index}"
+                style=discord.ButtonStyle.secondary if est_faite else discord.ButtonStyle.blurple, 
+                disabled=est_faite,
+                custom_id=f"quete_info_{quete['id']}"
             )
             button.callback = self.create_callback(index)
             self.add_item(button)
@@ -500,6 +509,8 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
     description="Description", 
     recompense_or="Pièces d'or", 
     type_quete="Choisis entre 'chat' ou 'vocal'",
+    objectif_messages="Nombre de messages requis (si quête chat, défaut: 5)",
+    renouvelable_24h="True = renouvelable toutes les 24h, False = 1 seule fois par membre",
     role_a_mentionner="Rôle à mentionner"
 )
 @app_commands.choices(type_quete=[
@@ -508,18 +519,29 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
 ])
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-async def ajouter_quete(interaction: discord.Interaction, titre: str, description: str, recompense_or: int, type_quete: str = "chat", role_a_mentionner: discord.Role = None):
+async def ajouter_quete(
+    interaction: discord.Interaction, 
+    titre: str, 
+    description: str, 
+    recompense_or: int, 
+    type_quete: str = "chat", 
+    objectif_messages: int = 5,
+    renouvelable_24h: bool = True,
+    role_a_mentionner: discord.Role = None
+):
     bot.quetes_list.append({
+        "id": str(uuid.uuid4())[:8],
         "titre": titre, 
         "description": description, 
         "recompense_or": recompense_or, 
-        "objectif_messages": 5,
-        "cooldown_heures": 24,
+        "objectif_messages": max(1, objectif_messages),
+        "cooldown_heures": 24 if renouvelable_24h else 0,
         "role_mention": role_a_mentionner,
         "type": type_quete
     })
     
-    await interaction.response.send_message(f"✅ Quête de type **{type_quete}** ajoutée avec succès !", ephemeral=True)
+    mode = "renouvelable toutes les 24h" if renouvelable_24h else "unique (1 seule fois par membre)"
+    await interaction.response.send_message(f"✅ Quête **{titre}** ({type_quete}, {mode}) ajoutée avec succès !", ephemeral=True)
 
 @bot.tree.command(name="supprimer_quete", description="[Admin] Supprimer une quête.")
 @app_commands.describe(numero="Numéro de la quête")
@@ -535,7 +557,7 @@ async def supprimer_quete(interaction: discord.Interaction, numero: int):
 
 
 # ==========================================
-# 2. GESTION DES QUIZ
+# 2. GESTION DES QUIZ (1 SEUL MESSAGE DE RÉUSSITE PAR QUIZ)
 # ==========================================
 
 class QuizView(discord.ui.View):
@@ -557,10 +579,14 @@ class QuizView(discord.ui.View):
                 return
 
             if option_choisie == self.bonne_reponse:
+                # Verrouillage immédiat pour ne jamais envoyer deux messages de victoire
                 self.quiz_fini = True
                 for child in self.children:
                     child.disabled = True
-                await interaction.response.edit_message(content=f"🎉 Bravo {interaction.user.mention} ! C'était la bonne réponse (**{self.bonne_reponse}**) !", view=self)
+                await interaction.response.edit_message(
+                    content=f"🎉 Bravo {interaction.user.mention} ! C'était la bonne réponse (**{self.bonne_reponse}**) !", 
+                    view=self
+                )
             else:
                 await interaction.response.send_message("❌ Mauvaise réponse !", ephemeral=True)
         return button_callback
