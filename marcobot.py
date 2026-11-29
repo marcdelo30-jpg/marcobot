@@ -12,7 +12,7 @@ intents.members = True
 intents.voice_states = True
 
 # ----------------------------------------------------
-# CONFIGURATION DES IDS DE SALONS (À remplacer par les vôtres)
+# CONFIGURATION DES IDS DE SALONS
 # ----------------------------------------------------
 ID_SALON_LOGS_QUETES = 1570182850056294471  # Salon où s'annoncent les réussites de quêtes
 ID_SALON_BOUTIQUE = 1571278306655867081     # Salon réservé uniquement à la boutique
@@ -105,7 +105,6 @@ class MarcoBot(commands.Bot):
         self.user_money = {}
         self.dernier_work = {}
         
-        # Suivi par (user_id, quete_id) pour garantir un seul message par quête accomplie
         self.dernieres_quetes = {}
         self.progression_messages = {}
         self.verrou_quetes = set()
@@ -142,7 +141,7 @@ class MarcoBot(commands.Bot):
                 a_conserver.append(item)
         self.roles_temporaires = a_conserver
 
-        # 2. Vérification des promotions de la boutique
+        # 2. Vérification des promotions de la boutique (remet le prix initial à la fin du temps)
         for article in self.boutique_list:
             exp_promo = article.get("promo_expiration")
             if article.get("promo_pourcent", 0) > 0 and exp_promo and maintenant >= exp_promo:
@@ -159,18 +158,20 @@ class MarcoBot(commands.Bot):
 # ==========================================
 
 def verifier_promo_article(article):
-    """Réinitialise la promo à la volée si la date d'expiration est dépassée."""
+    """Réinitialise la promo si la date d'expiration est dépassée."""
     exp = article.get("promo_expiration")
     if article.get("promo_pourcent", 0) > 0 and exp and datetime.now() >= exp:
         article["promo_pourcent"] = 0
         article["promo_expiration"] = None
 
 def calculer_prix_final(article):
+    """Calcule le prix réduit pendant la promo (ex: 100 avec 50% -> enlève 50 -> reste 50)."""
     verifier_promo_article(article)
     prix_base = article["prix"]
     promo = article.get("promo_pourcent", 0)
     if promo > 0:
-        return max(1, round(prix_base * (1 - promo / 100)))
+        montant_enleve = round(prix_base * (promo / 100))
+        return max(0, prix_base - montant_enleve)
     return prix_base
 
 def formater_temps_restant(expiration):
@@ -190,13 +191,12 @@ def formater_temps_restant(expiration):
     return f"{max(1, minutes)}m"
 
 def est_quete_validee(bot_instance, user_id, quete):
-    """Vérifie si l'utilisateur a déjà validé cette quête (unique ou en cooldown)."""
+    """Vérifie si l'utilisateur a déjà validé cette quête."""
     cle = (user_id, quete["id"])
     if cle in bot_instance.verrou_quetes:
         return True
     if cle in bot_instance.dernieres_quetes:
         cooldown_h = quete.get("cooldown_heures", 24)
-        # Si cooldown_h <= 0, la quête ne peut être faite qu'une seule fois à vie
         if cooldown_h <= 0:
             return True
         if datetime.now() < bot_instance.dernieres_quetes[cle] + timedelta(hours=cooldown_h):
@@ -243,7 +243,7 @@ class AchatBoutiqueView(discord.ui.View):
                 )
                 return
 
-            self.bot_instance.user_money[user_id] -= prix_a_payer
+            self.bot_instance.user_money[user_id] = solde_actuel - prix_a_payer
             type_rec = article.get("type_recompense", "objet")
             details_rec = ""
 
@@ -332,7 +332,8 @@ class PanneauBoutiqueView(discord.ui.View):
             if promo > 0:
                 temps_promo = formater_temps_restant(article.get("promo_expiration"))
                 info_temps = f" • Fin dans {temps_promo}" if article.get("promo_expiration") else ""
-                affichage_prix = f"🔥 **PROMO -{promo}%{info_temps}** | ~~{article['prix']}~~ ➔ **🪙 {prix_final} or**"
+                reduction_valeur = article["prix"] - prix_final
+                affichage_prix = f"🔥 **PROMO -{promo}% (-{reduction_valeur} or){info_temps}** | ~~{article['prix']}~~ ➔ **🪙 {prix_final} or**"
             else:
                 affichage_prix = f"🪙 {article['prix']} or"
 
@@ -362,7 +363,7 @@ def get_log_channel(guild, fallback_channel=None):
 
 
 # ==========================================
-# 0A. ÉCOUTEUR DE MESSAGES (QUÊTE CHAT - 1 SEUL MESSAGE PAR QUÊTE)
+# 0A. ÉCOUTEUR DE MESSAGES (QUÊTE CHAT)
 # ==========================================
 @bot.event
 async def on_message(message):
@@ -381,7 +382,6 @@ async def on_message(message):
             objectif = quete.get("objectif_messages", 5)
 
             if bot.progression_messages[cle_suivi] >= objectif:
-                # Verrouillage immédiat AVANT l'envoi du message pour empêcher tout doublon
                 bot.verrou_quetes.add(cle_suivi)
                 bot.dernieres_quetes[cle_suivi] = datetime.now()
                 bot.progression_messages[cle_suivi] = 0
@@ -402,7 +402,7 @@ async def on_message(message):
 
 
 # ==========================================
-# 0B. ÉCOUTEUR VOCAL (QUÊTE VOCAL - 1 SEUL MESSAGE PAR QUÊTE)
+# 0B. ÉCOUTEUR VOCAL (QUÊTE VOCAL)
 # ==========================================
 @bot.event
 async def on_voice_state_update(member, before, after):
@@ -418,7 +418,6 @@ async def on_voice_state_update(member, before, after):
                     continue
 
                 cle_suivi = (user_id, quete["id"])
-                # Verrouillage immédiat AVANT l'envoi du message pour empêcher tout doublon
                 bot.verrou_quetes.add(cle_suivi)
                 bot.dernieres_quetes[cle_suivi] = datetime.now()
 
@@ -557,7 +556,7 @@ async def supprimer_quete(interaction: discord.Interaction, numero: int):
 
 
 # ==========================================
-# 2. GESTION DES QUIZ (1 SEUL MESSAGE DE RÉUSSITE PAR QUIZ)
+# 2. GESTION DES QUIZ
 # ==========================================
 
 class QuizView(discord.ui.View):
@@ -579,7 +578,6 @@ class QuizView(discord.ui.View):
                 return
 
             if option_choisie == self.bonne_reponse:
-                # Verrouillage immédiat pour ne jamais envoyer deux messages de victoire
                 self.quiz_fini = True
                 for child in self.children:
                     child.disabled = True
@@ -900,7 +898,7 @@ async def ajouter_objet_boutique(
 @bot.tree.command(name="promo_boutique", description="[Admin] Appliquer une promotion temporaire ou illimitée sur un article.")
 @app_commands.describe(
     numero="Numéro de l'article dans la boutique (1, 2, 3...)",
-    reduction_pourcent="Pourcentage de réduction (ex: 50 pour -50%, ou 0 pour annuler la promo)",
+    reduction_pourcent="Pourcentage de réduction (ex: 50 enlève la moitié du prix, 0 annule la promo)",
     duree_valeur="Durée de la promo (laisser vide pour une promo illimitée)",
     unite_duree="Unité de temps de la promo (Minutes, Heures ou Jours)"
 )
@@ -925,8 +923,8 @@ async def promo_boutique(
         await interaction.response.send_message("❌ Numéro d'article invalide.", ephemeral=True)
         return
 
-    if not (0 <= reduction_pourcent <= 99):
-        await interaction.response.send_message("❌ La réduction doit être comprise entre **0%** (annuler) et **99%**.", ephemeral=True)
+    if not (0 <= reduction_pourcent <= 100):
+        await interaction.response.send_message("❌ La réduction doit être comprise entre **0%** (annuler) et **100%**.", ephemeral=True)
         return
 
     article = bot.boutique_list[index]
@@ -959,9 +957,11 @@ async def promo_boutique(
     article["promo_pourcent"] = reduction_pourcent
     article["promo_expiration"] = expiration
     prix_final = calculer_prix_final(article)
+    montant_enleve = article["prix"] - prix_final
 
     await interaction.response.send_message(
-        f"🔥 Promotion de **-{reduction_pourcent}%** appliquée sur **{article['nom']}** pendant {texte_duree} !\nNouveau prix : ~~{article['prix']}~~ ➔ **{prix_final} pièces d'or**.",
+        f"🔥 Promotion de **-{reduction_pourcent}%** (-{montant_enleve} or) appliquée sur **{article['nom']}** pendant {texte_duree} !\n"
+        f"Prix temporaire : ~~{article['prix']}~~ ➔ **{prix_final} pièces d'or** (reviendra à {article['prix']} or automatiquement après).",
         ephemeral=True
     )
 
@@ -979,7 +979,6 @@ async def supprimer_objet_boutique(interaction: discord.Interaction, numero: int
         await interaction.response.send_message("❌ Numéro d'article invalide.", ephemeral=True)
 
 
-# Gestionnaire d'erreur si un non-admin tente d'exécuter une commande admin
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.MissingPermissions):
