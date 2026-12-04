@@ -6,6 +6,25 @@ import random
 import uuid
 from datetime import datetime, timedelta
 
+FICHIER_CONFIG = "config_serveurs.json"
+
+def charger_config_serveurs():
+    """Charge la configuration des salons depuis le fichier JSON."""
+    if not os.path.exists(FICHIER_CONFIG):
+        return {}
+    try:
+        with open(FICHIER_CONFIG, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return {int(guild_id): int(salon_id) for guild_id, salon_id in data.items()}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+def sauvegarder_config_serveurs(salons_dict):
+    """Enregistre la configuration des salons dans le fichier JSON."""
+    data_a_sauver = {str(guild_id): salon_id for guild_id, salon_id in salons_dict.items()}
+    with open(FICHIER_CONFIG, "w", encoding="utf-8") as f:
+        json.dump(data_a_sauver, f, indent=4, ensure_ascii=False)
+        
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
@@ -101,13 +120,13 @@ class MarcoBot(commands.Bot):
         self.dernier_work = {}
 
         # Suivi strict des quêtes : nécessite une acceptation explicite via bouton
-        self.quetes_acceptees = set()       # Ensemble de (user_id, quete_id) actuellement en cours
-        self.dernieres_quetes = {}          # (user_id, quete_id) -> datetime de dernière validation
-        self.progression_messages = {}      # (user_id, quete_id) -> compteur de messages
-        self.verrou_quetes = set()          # Verrou anti-doublon immédiat
+        self.quetes_acceptees = set()
+        self.dernieres_quetes = {}
+        self.progression_messages = {}
+        self.verrou_quetes = set()
 
-        # Configuré dynamiquement par chaque admin via /definir_salon_quetes
-        self.salons_logs_serveurs = {}
+        # Configuré dynamiquement par chaque admin via /configuration
+        self.salons_messages_serveurs = {}
 
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
@@ -197,6 +216,56 @@ def est_quete_validee(bot_instance, user_id, quete):
         if datetime.now() < bot_instance.dernieres_quetes[cle] + timedelta(hours=cooldown_h):
             return True
     return False
+
+
+# ==========================================
+# VUE INTERACTIVE DE CONFIGURATION (/configuration)
+# ==========================================
+
+class SalonBotSelect(discord.ui.ChannelSelect):
+    def __init__(self, bot_instance):
+        super().__init__(
+            placeholder="📢 Choisis le salon où les messages du bot iront...",
+            min_values=1,
+            max_values=1,
+            channel_types=[discord.ChannelType.text]
+        )
+        self.bot_instance = bot_instance
+
+    async def callback(self, interaction: discord.Interaction):
+        salon_choisi = self.values[0]
+        self.bot_instance.salons_messages_serveurs[interaction.guild.id] = salon_choisi.id
+
+        embed = discord.Embed(
+            title="⚙️ Configuration de marcobot",
+            description=(
+                f"✅ **Salon enregistré avec succès !**\n\n"
+                f"Les messages automatiques du bot (annonces de quêtes, notifications...) "
+                f"seront désormais envoyés dans {salon_choisi.mention}."
+            ),
+            color=discord.Color.green()
+        )
+        await interaction.response.edit_message(embed=embed, view=self.view)
+
+
+class ConfigurationView(discord.ui.View):
+    def __init__(self, bot_instance):
+        super().__init__(timeout=180.0)
+        self.bot_instance = bot_instance
+        self.add_item(SalonBotSelect(bot_instance))
+
+    @discord.ui.button(label="🔄 Réinitialiser (Salon par défaut)", style=discord.ButtonStyle.secondary, row=1)
+    async def reset_salon(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.bot_instance.salons_messages_serveurs.pop(interaction.guild.id, None)
+        embed = discord.Embed(
+            title="⚙️ Configuration de marcobot",
+            description=(
+                "🔄 **Configuration réinitialisée.**\n\n"
+                "Aucun salon spécifique n'est défini : le bot répondra dans le salon actif ou le salon système du serveur."
+            ),
+            color=discord.Color.orange()
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
 
 
 # ==========================================
@@ -350,9 +419,9 @@ async def on_ready():
     print(f"Connecté en tant que {bot.user} (ID: {bot.user.id}) sur {len(bot.guilds)} serveur(s).")
 
 
-def get_log_channel(guild, fallback_channel=None):
-    """Récupère le salon configuré par l'admin du serveur, ou un salon de secours."""
-    salon_id = bot.salons_logs_serveurs.get(guild.id)
+def get_bot_message_channel(guild, fallback_channel=None):
+    """Récupère le salon configuré via /configuration, ou un salon de secours."""
+    salon_id = bot.salons_messages_serveurs.get(guild.id)
     if salon_id:
         channel = guild.get_channel(salon_id)
         if channel:
@@ -368,22 +437,33 @@ def get_log_channel(guild, fallback_channel=None):
 
 
 # ==========================================
-# 0. CONFIGURATION PAR SERVEUR (SANS ID EN DUR)
+# 0. COMMANDE /configuration PAR SERVEUR
 # ==========================================
 
-@bot.tree.command(name="definir_salon_quetes", description="[Admin] Choisir le salon où s'annoncent les réussites de quêtes sur ce serveur.")
-@app_commands.describe(salon="Salon texte pour les annonces de quêtes")
+@bot.tree.command(name="configuration", description="[Admin] Configurer le salon où les messages du bot sont envoyés.")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-async def definir_salon_quetes(interaction: discord.Interaction, salon: discord.TextChannel):
+async def configuration(interaction: discord.Interaction):
     if not interaction.guild:
         await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
         return
-    bot.salons_logs_serveurs[interaction.guild.id] = salon.id
-    await interaction.response.send_message(
-        f"✅ Le salon d'annonces de quêtes de **{interaction.guild.name}** est maintenant {salon.mention}.",
-        ephemeral=True
+
+    salon_actuel_id = bot.salons_messages_serveurs.get(interaction.guild.id)
+    salon_actuel = interaction.guild.get_channel(salon_actuel_id) if salon_actuel_id else None
+    etat_salon = salon_actuel.mention if salon_actuel else "*Aucun salon spécifique défini (envoi dans le salon actif)*"
+
+    embed = discord.Embed(
+        title="⚙️ Configuration de marcobot",
+        description=(
+            "Sélectionne ci-dessous le salon dans lequel le bot enverra ses messages automatiques "
+            "(validaton de quêtes, annonces, etc.).\n\n"
+            f"**Salon actuel :** {etat_salon}"
+        ),
+        color=discord.Color.blurple()
     )
+
+    view = ConfigurationView(bot)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
 # ==========================================
@@ -400,7 +480,6 @@ async def on_message(message):
         if quete.get("type") == "chat":
             cle_suivi = (user_id, quete["id"])
 
-            # Ne fait rien si le membre n'a pas explicitement accepté cette quête
             if cle_suivi not in bot.quetes_acceptees:
                 continue
 
@@ -412,7 +491,6 @@ async def on_message(message):
             objectif = quete.get("objectif_messages", 5)
 
             if bot.progression_messages[cle_suivi] >= objectif:
-                # Verrouillage et retrait immédiat des quêtes actives pour garantir 1 seul message
                 bot.verrou_quetes.add(cle_suivi)
                 bot.quetes_acceptees.discard(cle_suivi)
                 bot.dernieres_quetes[cle_suivi] = datetime.now()
@@ -422,7 +500,7 @@ async def on_message(message):
                 bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
 
                 try:
-                    target_channel = get_log_channel(message.guild, message.channel)
+                    target_channel = get_bot_message_channel(message.guild, message.channel)
                     if target_channel:
                         await target_channel.send(
                             f"🎉 Bravo {message.author.mention} ! Tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
@@ -449,7 +527,6 @@ async def on_voice_state_update(member, before, after):
             if quete.get("type") == "vocal":
                 cle_suivi = (user_id, quete["id"])
 
-                # Ne fait rien si le membre n'a pas explicitement accepté cette quête
                 if cle_suivi not in bot.quetes_acceptees:
                     continue
 
@@ -457,7 +534,6 @@ async def on_voice_state_update(member, before, after):
                     bot.quetes_acceptees.discard(cle_suivi)
                     continue
 
-                # Verrouillage et retrait immédiat des quêtes actives pour garantir 1 seul message
                 bot.verrou_quetes.add(cle_suivi)
                 bot.quetes_acceptees.discard(cle_suivi)
                 bot.dernieres_quetes[cle_suivi] = datetime.now()
@@ -466,7 +542,7 @@ async def on_voice_state_update(member, before, after):
                 bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
 
                 try:
-                    target_channel = get_log_channel(after.channel.guild, after.channel.guild.system_channel)
+                    target_channel = get_bot_message_channel(after.channel.guild, after.channel.guild.system_channel)
                     if target_channel:
                         await target_channel.send(
                             f"🎙️ Bravo {member.mention} ! En rejoignant le salon vocal **{after.channel.name}**, tu as validé la quête **{quete['titre']}** et gagné **{recompense} pièces d'or** !"
@@ -629,7 +705,6 @@ class QuizView(discord.ui.View):
                 return
 
             if option_choisie == self.bonne_reponse:
-                # Verrouillage immédiat : un seul message envoyé pour ce quiz
                 self.quiz_fini = True
                 for child in self.children:
                     child.disabled = True
