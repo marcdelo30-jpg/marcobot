@@ -2,11 +2,23 @@ import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 import os
+import json
 import random
 import uuid
 from datetime import datetime, timedelta
 
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+intents.voice_states = True
+
 FICHIER_CONFIG = "config_serveurs.json"
+FICHIER_BOUTIQUES = "boutiques_serveurs.json"
+
+
+# ==========================================
+# SAUVEGARDE & CHARGEMENT JSON
+# ==========================================
 
 def charger_config_serveurs():
     """Charge la configuration des salons depuis le fichier JSON."""
@@ -24,11 +36,40 @@ def sauvegarder_config_serveurs(salons_dict):
     data_a_sauver = {str(guild_id): salon_id for guild_id, salon_id in salons_dict.items()}
     with open(FICHIER_CONFIG, "w", encoding="utf-8") as f:
         json.dump(data_a_sauver, f, indent=4, ensure_ascii=False)
-        
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
-intents.voice_states = True
+
+def charger_boutiques_serveurs():
+    """Charge les articles de boutique de chaque serveur depuis le fichier JSON."""
+    if not os.path.exists(FICHIER_BOUTIQUES):
+        return {}
+    try:
+        with open(FICHIER_BOUTIQUES, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            boutiques = {}
+            for guild_id_str, articles in data.items():
+                liste_propre = []
+                for art in articles:
+                    copie = dict(art)
+                    if copie.get("promo_expiration"):
+                        copie["promo_expiration"] = datetime.fromisoformat(copie["promo_expiration"])
+                    liste_propre.append(copie)
+                boutiques[int(guild_id_str)] = liste_propre
+            return boutiques
+    except (json.JSONDecodeError, OSError, ValueError):
+        return {}
+
+def sauvegarder_boutiques_serveurs(boutiques_dict):
+    """Enregistre les boutiques de chaque serveur dans le fichier JSON."""
+    data_a_sauver = {}
+    for guild_id, articles in boutiques_dict.items():
+        liste_serialisee = []
+        for art in articles:
+            copie = dict(art)
+            if isinstance(copie.get("promo_expiration"), datetime):
+                copie["promo_expiration"] = copie["promo_expiration"].isoformat()
+            liste_serialisee.append(copie)
+        data_a_sauver[str(guild_id)] = liste_serialisee
+    with open(FICHIER_BOUTIQUES, "w", encoding="utf-8") as f:
+        json.dump(data_a_sauver, f, indent=4, ensure_ascii=False)
 
 
 class MarcoBot(commands.Bot):
@@ -98,20 +139,8 @@ class MarcoBot(commands.Bot):
             }
         ]
 
-        self.boutique_list = [
-            {
-                "nom": "Badge VIP Collector",
-                "description": "Un objet collector prestigieux dans ton inventaire.",
-                "prix": 250,
-                "promo_pourcent": 0,
-                "promo_expiration": None,
-                "type_recompense": "objet",
-                "role_id": None,
-                "duree_totale_minutes": None,
-                "duree_affichage": None,
-                "bonus_or": 0
-            }
-        ]
+        # Chaque serveur possède sa propre boutique vide au départ, créée par ses admins
+        self.boutiques_serveurs = charger_boutiques_serveurs()
 
         self.roles_temporaires = []
         self.user_inventories = {}
@@ -126,7 +155,13 @@ class MarcoBot(commands.Bot):
         self.verrou_quetes = set()
 
         # Configuré dynamiquement par chaque admin via /configuration
-        self.salons_messages_serveurs = {}
+        self.salons_messages_serveurs = charger_config_serveurs()
+
+    def get_boutique(self, guild_id: int) -> list:
+        """Retourne la liste des articles de la boutique du serveur donné."""
+        if guild_id not in self.boutiques_serveurs:
+            self.boutiques_serveurs[guild_id] = []
+        return self.boutiques_serveurs[guild_id]
 
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
@@ -141,6 +176,7 @@ class MarcoBot(commands.Bot):
         """Vérifie chaque minute les rôles temporaires expirés ET les promotions expirées."""
         maintenant = datetime.now()
 
+        # 1. Rôles temporaires expirés
         a_conserver = []
         for item in self.roles_temporaires:
             if maintenant >= item["expiration"]:
@@ -158,11 +194,17 @@ class MarcoBot(commands.Bot):
                 a_conserver.append(item)
         self.roles_temporaires = a_conserver
 
-        for article in self.boutique_list:
-            exp_promo = article.get("promo_expiration")
-            if article.get("promo_pourcent", 0) > 0 and exp_promo and maintenant >= exp_promo:
-                article["promo_pourcent"] = 0
-                article["promo_expiration"] = None
+        # 2. Promotions expirées sur chaque serveur
+        modifie = False
+        for articles in self.boutiques_serveurs.values():
+            for article in articles:
+                exp_promo = article.get("promo_expiration")
+                if article.get("promo_pourcent", 0) > 0 and exp_promo and maintenant >= exp_promo:
+                    article["promo_pourcent"] = 0
+                    article["promo_expiration"] = None
+                    modifie = True
+        if modifie:
+            sauvegarder_boutiques_serveurs(self.boutiques_serveurs)
 
     @verifier_expirations.before_loop
     async def before_verifier_expirations(self):
@@ -173,14 +215,16 @@ class MarcoBot(commands.Bot):
 # UTILITAIRES DE CALCUL DE PRIX & PROMOS
 # ==========================================
 
-def verifier_promo_article(article):
+def verifier_promo_article(article, boutiques_dict=None):
     exp = article.get("promo_expiration")
     if article.get("promo_pourcent", 0) > 0 and exp and datetime.now() >= exp:
         article["promo_pourcent"] = 0
         article["promo_expiration"] = None
+        if boutiques_dict is not None:
+            sauvegarder_boutiques_serveurs(boutiques_dict)
 
-def calculer_prix_final(article):
-    verifier_promo_article(article)
+def calculer_prix_final(article, boutiques_dict=None):
+    verifier_promo_article(article, boutiques_dict)
     prix_base = article["prix"]
     promo = article.get("promo_pourcent", 0)
     if promo > 0:
@@ -235,6 +279,7 @@ class SalonBotSelect(discord.ui.ChannelSelect):
     async def callback(self, interaction: discord.Interaction):
         salon_choisi = self.values[0]
         self.bot_instance.salons_messages_serveurs[interaction.guild.id] = salon_choisi.id
+        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs)
 
         embed = discord.Embed(
             title="⚙️ Configuration de marcobot",
@@ -257,6 +302,8 @@ class ConfigurationView(discord.ui.View):
     @discord.ui.button(label="🔄 Réinitialiser (Salon par défaut)", style=discord.ButtonStyle.secondary, row=1)
     async def reset_salon(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.bot_instance.salons_messages_serveurs.pop(interaction.guild.id, None)
+        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs)
+
         embed = discord.Embed(
             title="⚙️ Configuration de marcobot",
             description=(
@@ -269,16 +316,18 @@ class ConfigurationView(discord.ui.View):
 
 
 # ==========================================
-# VUES DE LA BOUTIQUE & ACHAT
+# VUES DE LA BOUTIQUE & ACHAT (PAR SERVEUR)
 # ==========================================
 
 class AchatBoutiqueView(discord.ui.View):
-    def __init__(self, bot_instance):
+    def __init__(self, bot_instance, guild_id: int):
         super().__init__(timeout=120.0)
         self.bot_instance = bot_instance
+        self.guild_id = guild_id
+        boutique_serveur = self.bot_instance.get_boutique(guild_id)
 
-        for index, article in enumerate(self.bot_instance.boutique_list):
-            prix_final = calculer_prix_final(article)
+        for index, article in enumerate(boutique_serveur):
+            prix_final = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
             promo = article.get("promo_pourcent", 0)
             tag_promo = f" [-{promo}%]" if promo > 0 else ""
 
@@ -291,12 +340,13 @@ class AchatBoutiqueView(discord.ui.View):
 
     def create_buy_callback(self, index):
         async def buy_callback(interaction: discord.Interaction):
-            if not (0 <= index < len(self.bot_instance.boutique_list)):
+            boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
+            if not (0 <= index < len(boutique_serveur)):
                 await interaction.response.send_message("❌ Cet article n'est plus disponible.", ephemeral=True)
                 return
 
-            article = self.bot_instance.boutique_list[index]
-            prix_a_payer = calculer_prix_final(article)
+            article = boutique_serveur[index]
+            prix_a_payer = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
             user_id = interaction.user.id
             solde_actuel = self.bot_instance.user_money.get(user_id, 0)
 
@@ -361,28 +411,38 @@ class PanneauBoutiqueView(discord.ui.View):
 
     @discord.ui.button(label="🛒 Ouvrir la Boutique", style=discord.ButtonStyle.blurple, custom_id="persistent_open_boutique")
     async def open_boutique(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            await interaction.response.send_message("❌ La boutique s'utilise uniquement sur un serveur.", ephemeral=True)
+            return
+
+        boutique_serveur = self.bot_instance.get_boutique(interaction.guild.id)
         solde_user = self.bot_instance.user_money.get(interaction.user.id, 0)
+
         embed = discord.Embed(
             title="🛒 Catalogue de la Boutique",
             description=f"💰 Ton solde actuel : **{solde_user} pièces d'or**\nClique sur un bouton vert ci-dessous pour acheter !",
             color=discord.Color.purple()
         )
 
-        if not self.bot_instance.boutique_list:
-            embed.add_field(name="Boutique vide", value="Aucun article disponible pour le moment.", inline=False)
+        if not boutique_serveur:
+            embed.add_field(
+                name="Boutique vide",
+                value="Aucun article n'a encore été créé sur ce serveur.\n*(Les administrateurs peuvent en créer avec `/ajouter_objet_boutique`)*",
+                inline=False
+            )
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
-        for idx, article in enumerate(self.bot_instance.boutique_list, start=1):
-            prix_final = calculer_prix_final(article)
+        for idx, article in enumerate(boutique_serveur, start=1):
+            prix_final = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
             type_rec = article.get("type_recompense", "objet")
             badge_recompense = ""
 
-            if type_rec == "role_illimite" and article.get("role_id") and interaction.guild:
+            if type_rec == "role_illimite" and article.get("role_id"):
                 role = interaction.guild.get_role(article["role_id"])
                 if role:
                     badge_recompense = f"\n♾️ **Récompense :** Rôle {role.mention} (Illimité)"
-            elif type_rec == "role_limite" and article.get("role_id") and interaction.guild:
+            elif type_rec == "role_limite" and article.get("role_id"):
                 role = interaction.guild.get_role(article["role_id"])
                 if role:
                     affichage = article.get("duree_affichage", f"{article.get('duree_totale_minutes')} min")
@@ -407,7 +467,7 @@ class PanneauBoutiqueView(discord.ui.View):
                 inline=False
             )
 
-        view = AchatBoutiqueView(self.bot_instance)
+        view = AchatBoutiqueView(self.bot_instance, interaction.guild.id)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
@@ -456,7 +516,7 @@ async def configuration(interaction: discord.Interaction):
         title="⚙️ Configuration de marcobot",
         description=(
             "Sélectionne ci-dessous le salon dans lequel le bot enverra ses messages automatiques "
-            "(validaton de quêtes, annonces, etc.).\n\n"
+            "(validation de quêtes, annonces, etc.).\n\n"
             f"**Salon actuel :** {etat_salon}"
         ),
         color=discord.Color.blurple()
@@ -947,23 +1007,36 @@ async def pile_ou_face(interaction: discord.Interaction, choix: str, mise: int):
 
 
 # ==========================================
-# 5. COMMANDES ADMIN DE LA BOUTIQUE & PROMOTIONS TEMPORAIRES
+# 5. COMMANDES ADMIN DE LA BOUTIQUE (CRÉÉE PAR LES ADMINS PAR SERVEUR)
 # ==========================================
 
 @bot.tree.command(name="panneau_boutique", description="[Admin] Poster le message permanent avec le bouton de la boutique.")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def panneau_boutique(interaction: discord.Interaction):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+
+    boutique_serveur = bot.get_boutique(interaction.guild.id)
     embed = discord.Embed(
         title="🛒 Catalogue de la Boutique",
         description="Dépense tes pièces d'or pour obtenir des rôles exclusifs (temporaires ou permanents), des coffres d'or et des objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
         color=discord.Color.gold()
     )
     await interaction.channel.send(embed=embed, view=PanneauBoutiqueView(bot))
-    await interaction.response.send_message("✅ Panneau permanent de la boutique installé dans ce salon !", ephemeral=True)
+
+    info_vide = (
+        "\n⚠️ Ta boutique est actuellement vide : utilise `/ajouter_objet_boutique` pour créer tes propres articles !"
+        if not boutique_serveur else ""
+    )
+    await interaction.response.send_message(
+        f"✅ Panneau permanent de la boutique installé dans ce salon !{info_vide}",
+        ephemeral=True
+    )
 
 
-@bot.tree.command(name="ajouter_objet_boutique", description="[Admin] Créer un objet, sa récompense et sa durée au choix.")
+@bot.tree.command(name="ajouter_objet_boutique", description="[Admin] Créer un article dans le catalogue de la boutique de ce serveur.")
 @app_commands.describe(
     nom="Nom de l'objet ou accessoire",
     description="Description affichée dans la boutique",
@@ -1000,6 +1073,10 @@ async def ajouter_objet_boutique(
     unite_duree: str = "heures",
     bonus_or: int = 0
 ):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+
     if prix <= 0:
         await interaction.response.send_message("❌ Le prix doit être supérieur à 0.", ephemeral=True)
         return
@@ -1030,7 +1107,8 @@ async def ajouter_objet_boutique(
         await interaction.response.send_message("❌ Tu dois indiquer un montant dans `bonus_or` supérieur à 0 !", ephemeral=True)
         return
 
-    bot.boutique_list.append({
+    boutique_serveur = bot.get_boutique(interaction.guild.id)
+    boutique_serveur.append({
         "nom": nom,
         "description": description,
         "prix": prix,
@@ -1042,6 +1120,7 @@ async def ajouter_objet_boutique(
         "duree_affichage": duree_affichage,
         "bonus_or": bonus_or if type_recompense == "or" else 0
     })
+    sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
 
     resume = ""
     if type_recompense == "role_illimite":
@@ -1054,7 +1133,7 @@ async def ajouter_objet_boutique(
         resume = "🎒 Objet collector"
 
     await interaction.response.send_message(
-        f"✅ Article **{nom}** ajouté à la boutique pour **{prix} pièces d'or** !\n**Récompense configurée :** {resume}",
+        f"✅ Article **#{len(boutique_serveur)} - {nom}** ajouté à la boutique de **{interaction.guild.name}** pour **{prix} pièces d'or** !\n**Récompense configurée :** {resume}",
         ephemeral=True
     )
 
@@ -1082,8 +1161,13 @@ async def promo_boutique(
     duree_valeur: int = None,
     unite_duree: str = "heures"
 ):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+
+    boutique_serveur = bot.get_boutique(interaction.guild.id)
     index = numero - 1
-    if not (0 <= index < len(bot.boutique_list)):
+    if not (0 <= index < len(boutique_serveur)):
         await interaction.response.send_message("❌ Numéro d'article invalide.", ephemeral=True)
         return
 
@@ -1091,11 +1175,12 @@ async def promo_boutique(
         await interaction.response.send_message("❌ La réduction doit être comprise entre **0%** (annuler) et **100%**.", ephemeral=True)
         return
 
-    article = bot.boutique_list[index]
+    article = boutique_serveur[index]
 
     if reduction_pourcent == 0:
         article["promo_pourcent"] = 0
         article["promo_expiration"] = None
+        sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
         await interaction.response.send_message(
             f"🔄 Promotion retirée sur **{article['nom']}**. Le prix est revenu à **{article['prix']} pièces d'or**.",
             ephemeral=True
@@ -1120,7 +1205,8 @@ async def promo_boutique(
 
     article["promo_pourcent"] = reduction_pourcent
     article["promo_expiration"] = expiration
-    prix_final = calculer_prix_final(article)
+    sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
+    prix_final = calculer_prix_final(article, bot.boutiques_serveurs)
     montant_enleve = article["prix"] - prix_final
 
     await interaction.response.send_message(
@@ -1130,14 +1216,20 @@ async def promo_boutique(
     )
 
 
-@bot.tree.command(name="supprimer_objet_boutique", description="[Admin] Supprimer un article de la boutique.")
+@bot.tree.command(name="supprimer_objet_boutique", description="[Admin] Supprimer un article de la boutique de ce serveur.")
 @app_commands.describe(numero="Numéro de l'article à retirer")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def supprimer_objet_boutique(interaction: discord.Interaction, numero: int):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+
+    boutique_serveur = bot.get_boutique(interaction.guild.id)
     index = numero - 1
-    if 0 <= index < len(bot.boutique_list):
-        objet_retire = bot.boutique_list.pop(index)
+    if 0 <= index < len(boutique_serveur):
+        objet_retire = boutique_serveur.pop(index)
+        sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
         await interaction.response.send_message(f"🗑️ L'article **{objet_retire['nom']}** a été retiré de la boutique.", ephemeral=True)
     else:
         await interaction.response.send_message("❌ Numéro d'article invalide.", ephemeral=True)
