@@ -316,92 +316,120 @@ class ConfigurationView(discord.ui.View):
 
 
 # ==========================================
-# VUES DE LA BOUTIQUE & ACHAT (PAR SERVEUR)
+# VUES DE LA BOUTIQUE & ACHAT (SÉLECTIONNEUR FAÇON DRAFTBOT)
 # ==========================================
 
-class AchatBoutiqueView(discord.ui.View):
+class ArticleBoutiqueSelect(discord.ui.Select):
     def __init__(self, bot_instance, guild_id: int):
-        super().__init__(timeout=120.0)
         self.bot_instance = bot_instance
         self.guild_id = guild_id
         boutique_serveur = self.bot_instance.get_boutique(guild_id)
 
-        for index, article in enumerate(boutique_serveur):
+        options = []
+        # Discord limite un Select à 25 options maximum
+        for index, article in enumerate(boutique_serveur[:25]):
             prix_final = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
             promo = article.get("promo_pourcent", 0)
-            tag_promo = f" [-{promo}%]" if promo > 0 else ""
+            tag_promo = f" (-{promo}%)" if promo > 0 else ""
 
-            button = discord.ui.Button(
-                label=f"Acheter #{index + 1} ({prix_final} 🪙){tag_promo}",
-                style=discord.ButtonStyle.green
-            )
-            button.callback = self.create_buy_callback(index)
-            self.add_item(button)
-
-    def create_buy_callback(self, index):
-        async def buy_callback(interaction: discord.Interaction):
-            boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
-            if not (0 <= index < len(boutique_serveur)):
-                await interaction.response.send_message("❌ Cet article n'est plus disponible.", ephemeral=True)
-                return
-
-            article = boutique_serveur[index]
-            prix_a_payer = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
-            user_id = interaction.user.id
-            solde_actuel = self.bot_instance.user_money.get(user_id, 0)
-
-            if solde_actuel < prix_a_payer:
-                await interaction.response.send_message(
-                    f"❌ Solde insuffisant ! Tu as **{solde_actuel} pièces**, mais **{article['nom']}** coûte **{prix_a_payer} pièces**.",
-                    ephemeral=True
-                )
-                return
-
-            self.bot_instance.user_money[user_id] = solde_actuel - prix_a_payer
             type_rec = article.get("type_recompense", "objet")
-            details_rec = ""
+            emoji_map = {
+                "role_illimite": "♾️",
+                "role_limite": "⏳",
+                "or": "💰",
+                "objet": "🎒"
+            }
+            emoji = emoji_map.get(type_rec, "🛒")
 
-            if type_rec in ["role_illimite", "role_limite"] and article.get("role_id") and interaction.guild:
-                role = interaction.guild.get_role(article["role_id"])
-                if role:
-                    try:
-                        await interaction.user.add_roles(role, reason=f"Achat boutique : {article['nom']}")
-                        if type_rec == "role_limite" and article.get("duree_totale_minutes"):
-                            minutes = article["duree_totale_minutes"]
-                            affichage = article.get("duree_affichage", f"{minutes} min")
-                            expiration = datetime.now() + timedelta(minutes=minutes)
-                            self.bot_instance.roles_temporaires.append({
-                                "guild_id": interaction.guild.id,
-                                "user_id": user_id,
-                                "role_id": role.id,
-                                "expiration": expiration
-                            })
-                            details_rec = f"\n⏳ Le rôle **{role.name}** t'a été attribué pendant **{affichage}** !"
-                        else:
-                            details_rec = f"\n♾️ Le rôle **{role.name}** t'a été attribué de façon **illimitée** !"
-                    except discord.Forbidden:
-                        details_rec = f"\n⚠️ Le bot n'a pas la permission de donner le rôle **{role.name}** (place le rôle du bot tout en haut)."
+            desc_courte = article["description"][:95] + "..." if len(article["description"]) > 95 else article["description"]
+            label_option = f"#{index + 1} • {article['nom']} — {prix_final} or{tag_promo}"
 
-            elif type_rec == "or":
-                gain_bonus = article.get("bonus_or", 0)
-                self.bot_instance.user_money[user_id] += gain_bonus
-                details_rec = f"\n💰 Tu as reçu un coffre contenant **{gain_bonus} pièces d'or** !"
+            options.append(
+                discord.SelectOption(
+                    label=label_option[:100],
+                    description=desc_courte,
+                    value=str(index),
+                    emoji=emoji
+                )
+            )
 
-            if user_id not in self.bot_instance.user_inventories:
-                self.bot_instance.user_inventories[user_id] = []
+        super().__init__(
+            placeholder="Choisis un article à acheter",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
 
-            self.bot_instance.user_inventories[user_id].append({
-                "nom": article["nom"],
-                "rarete": "Boutique",
-                "description": article["description"],
-                "image": "https://images.unsplash.com/photo-1513151233558-d860c5398176?w=500"
-            })
+    async def callback(self, interaction: discord.Interaction):
+        index = int(self.values[0])
+        boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
 
+        if not (0 <= index < len(boutique_serveur)):
+            await interaction.response.send_message("❌ Cet article n'est plus disponible.", ephemeral=True)
+            return
+
+        article = boutique_serveur[index]
+        prix_a_payer = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
+        user_id = interaction.user.id
+        solde_actuel = self.bot_instance.user_money.get(user_id, 0)
+
+        if solde_actuel < prix_a_payer:
             await interaction.response.send_message(
-                f"🎉 Achat validé : **{article['nom']}** pour **{prix_a_payer} pièces d'or** !{details_rec}",
+                f"❌ Solde insuffisant ! Tu as **{solde_actuel} pièces**, mais **{article['nom']}** coûte **{prix_a_payer} pièces**.",
                 ephemeral=True
             )
-        return buy_callback
+            return
+
+        self.bot_instance.user_money[user_id] = solde_actuel - prix_a_payer
+        type_rec = article.get("type_recompense", "objet")
+        details_rec = ""
+
+        if type_rec in ["role_illimite", "role_limite"] and article.get("role_id") and interaction.guild:
+            role = interaction.guild.get_role(article["role_id"])
+            if role:
+                try:
+                    await interaction.user.add_roles(role, reason=f"Achat boutique : {article['nom']}")
+                    if type_rec == "role_limite" and article.get("duree_totale_minutes"):
+                        minutes = article["duree_totale_minutes"]
+                        affichage = article.get("duree_affichage", f"{minutes} min")
+                        expiration = datetime.now() + timedelta(minutes=minutes)
+                        self.bot_instance.roles_temporaires.append({
+                            "guild_id": interaction.guild.id,
+                            "user_id": user_id,
+                            "role_id": role.id,
+                            "expiration": expiration
+                        })
+                        details_rec = f"\n⏳ Le rôle **{role.name}** t'a été attribué pendant **{affichage}** !"
+                    else:
+                        details_rec = f"\n♾️ Le rôle **{role.name}** t'a été attribué de façon **illimitée** !"
+                except discord.Forbidden:
+                    details_rec = f"\n⚠️ Le bot n'a pas la permission de donner le rôle **{role.name}** (place le rôle du bot tout en haut)."
+
+        elif type_rec == "or":
+            gain_bonus = article.get("bonus_or", 0)
+            self.bot_instance.user_money[user_id] += gain_bonus
+            details_rec = f"\n💰 Tu as reçu un coffre contenant **{gain_bonus} pièces d'or** !"
+
+        if user_id not in self.bot_instance.user_inventories:
+            self.bot_instance.user_inventories[user_id] = []
+
+        self.bot_instance.user_inventories[user_id].append({
+            "nom": article["nom"],
+            "rarete": "Boutique",
+            "description": article["description"],
+            "image": "https://images.unsplash.com/photo-1513151233558-d860c5398176?w=500"
+        })
+
+        await interaction.response.send_message(
+            f"🎉 Achat validé : **{article['nom']}** pour **{prix_a_payer} pièces d'or** !{details_rec}",
+            ephemeral=True
+        )
+
+
+class AchatBoutiqueView(discord.ui.View):
+    def __init__(self, bot_instance, guild_id: int):
+        super().__init__(timeout=120.0)
+        self.add_item(ArticleBoutiqueSelect(bot_instance, guild_id))
 
 
 class PanneauBoutiqueView(discord.ui.View):
@@ -420,7 +448,7 @@ class PanneauBoutiqueView(discord.ui.View):
 
         embed = discord.Embed(
             title="Bienvenue dans la boutique officielle",
-            description=f"💰 Ton solde actuel : **{solde_user} pièces d'or**\nClique sur un bouton vert ci-dessous pour acheter !",
+            description=f"💰 Ton solde actuel : **{solde_user} pièces d'or**\nSélectionne un article dans le menu déroulant ci-dessous pour l'acheter !",
             color=discord.Color.purple()
         )
 
@@ -433,7 +461,7 @@ class PanneauBoutiqueView(discord.ui.View):
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
-        for idx, article in enumerate(boutique_serveur, start=1):
+        for idx, article in enumerate(boutique_serveur[:25], start=1):
             prix_final = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
             type_rec = article.get("type_recompense", "objet")
             badge_recompense = ""
