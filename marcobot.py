@@ -419,7 +419,7 @@ class PanneauBoutiqueView(discord.ui.View):
         solde_user = self.bot_instance.user_money.get(interaction.user.id, 0)
 
         embed = discord.Embed(
-            title="🛒 Catalogue de la Boutique",
+            title="Bienvenue dans la boutique officielle",
             description=f"💰 Ton solde actuel : **{solde_user} pièces d'or**\nClique sur un bouton vert ci-dessous pour acheter !",
             color=discord.Color.purple()
         )
@@ -1020,7 +1020,7 @@ async def panneau_boutique(interaction: discord.Interaction):
 
     boutique_serveur = bot.get_boutique(interaction.guild.id)
     embed = discord.Embed(
-        title="🛒 Catalogue de la Boutique",
+        title="Bienvenue dans la boutique officielle",
         description="Dépense tes pièces d'or pour obtenir des rôles exclusifs (temporaires ou permanents), des coffres d'or et des objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
         color=discord.Color.gold()
     )
