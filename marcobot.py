@@ -325,7 +325,6 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
                     duree_totale_minutes = val * 1440
                     duree_affichage = f"{val} jour(s)"
                 else:
-                    # Par défaut en heures si l'admin met juste un chiffre
                     val = int(texte_duree)
                     duree_totale_minutes = val * 60
                     duree_affichage = f"{val} heure(s)"
@@ -955,62 +954,80 @@ async def on_voice_state_update(member, before, after):
 
 
 # ==========================================
-# 1. GESTION DES QUÊTES (AVEC ACCEPTATION OBLIGATOIRE)
+# 1. GESTION DES QUÊTES (SÉLECTIONNEUR + ACCEPTATION OBLIGATOIRE)
 # ==========================================
+
+class QueteSelect(discord.ui.Select):
+    def __init__(self, bot_instance):
+        self.bot_instance = bot_instance
+        options = []
+
+        for index, quete in enumerate(self.bot_instance.quetes_list[:25]):
+            type_q = quete.get("type", "chat").upper()
+            emoji = "🎙️" if type_q == "VOCAL" else "💬"
+            desc = f"{quete['description']} (+{quete['recompense_or']} or • {type_q})"
+            options.append(
+                discord.SelectOption(
+                    label=quete["titre"][:100],
+                    description=desc[:100],
+                    value=str(index),
+                    emoji=emoji
+                )
+            )
+
+        super().__init__(
+            placeholder="Choisis une quête à accepter...",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        index = int(self.values[0])
+        if not (0 <= index < len(self.bot_instance.quetes_list)):
+            await interaction.response.send_message("❌ Cette quête n'existe plus.", ephemeral=True)
+            return
+
+        quete = self.bot_instance.quetes_list[index]
+        user_id = interaction.user.id
+        cle_suivi = (user_id, quete["id"])
+
+        if est_quete_validee(self.bot_instance, user_id, quete):
+            await interaction.response.send_message(
+                f"✅ Tu as déjà accompli la quête **{quete['titre']}** ! Reviens plus tard ou choisis une autre quête.",
+                ephemeral=True
+            )
+            return
+
+        if cle_suivi in self.bot_instance.quetes_acceptees:
+            await interaction.response.send_message(
+                f"⏳ Tu as déjà accepté la quête **{quete['titre']}** ! Accomplis l'objectif maintenant.",
+                ephemeral=True
+            )
+            return
+
+        self.bot_instance.quetes_acceptees.add(cle_suivi)
+        self.bot_instance.progression_messages[cle_suivi] = 0
+
+        await interaction.response.send_message(
+            f"✅ Quête acceptée : **{quete['titre']}** !\n**Objectif :** {quete['description']}",
+            ephemeral=True
+        )
+
 
 class DynamicQueteView(discord.ui.View):
     def __init__(self, bot_instance):
         super().__init__(timeout=None)
-        self.bot_instance = bot_instance
+        if bot_instance.quetes_list:
+            self.add_item(QueteSelect(bot_instance))
 
-        for index, quete in enumerate(self.bot_instance.quetes_list):
-            button = discord.ui.Button(
-                label=f"Accepter : {quete['titre']}",
-                style=discord.ButtonStyle.blurple,
-                custom_id=f"accepter_quete_{quete['id']}"
-            )
-            button.callback = self.create_callback(index)
-            self.add_item(button)
-
-    def create_callback(self, index):
-        async def button_callback(interaction: discord.Interaction):
-            if index >= len(self.bot_instance.quetes_list):
-                await interaction.response.send_message("❌ Cette quête n'existe plus.", ephemeral=True)
-                return
-
-            quete = self.bot_instance.quetes_list[index]
-            user_id = interaction.user.id
-            cle_suivi = (user_id, quete["id"])
-
-            if est_quete_validee(self.bot_instance, user_id, quete):
-                await interaction.response.send_message(
-                    f"✅ Tu as déjà accompli la quête **{quete['titre']}** ! Reviens plus tard ou choisis une autre quête.",
-                    ephemeral=True
-                )
-                return
-
-            if cle_suivi in self.bot_instance.quetes_acceptees:
-                await interaction.response.send_message(
-                    f"⏳ Tu as déjà accepté la quête **{quete['titre']}** ! Accomplis l'objectif maintenant.",
-                    ephemeral=True
-                )
-                return
-
-            self.bot_instance.quetes_acceptees.add(cle_suivi)
-            self.bot_instance.progression_messages[cle_suivi] = 0
-
-            await interaction.response.send_message(
-                f"✅ Quête acceptée : **{quete['titre']}** !\n**Objectif :** {quete['description']}",
-                ephemeral=True
-            )
-        return button_callback
 
 @bot.tree.command(name="quetes_journalieres", description="Voir et accepter les quêtes journalières.")
 @app_commands.describe(role_a_mentionner="Rôle optionnel à mentionner")
 async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionner: discord.Role = None):
     embed = discord.Embed(
         title="🌟 Quêtes Journalières",
-        description="Clique sur un bouton ci-dessous pour **accepter** une quête avant de l'accomplir !",
+        description="Sélectionne une quête dans le menu déroulant ci-dessous pour **l'accepter** avant de l'accomplir !",
         color=discord.Color.gold()
     )
 
@@ -1021,7 +1038,7 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
         embed.add_field(name="Aucune quête", value="Reviens plus tard !", inline=False)
         await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
     else:
-        for i, q in enumerate(bot.quetes_list, start=1):
+        for i, q in enumerate(bot.quetes_list[:25], start=1):
             embed.add_field(
                 name=f"Quête #{i} : {q['titre']}",
                 value=f"**Objectif :** {q['description']}\n**Récompense :** {q['recompense_or']} pièces d'or\n**Type :** {q.get('type', 'chat').upper()}",
