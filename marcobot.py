@@ -31,11 +31,13 @@ def charger_config_serveurs():
     except (json.JSONDecodeError, OSError):
         return {}
 
+
 def sauvegarder_config_serveurs(salons_dict):
     """Enregistre la configuration des salons dans le fichier JSON."""
     data_a_sauver = {str(guild_id): salon_id for guild_id, salon_id in salons_dict.items()}
     with open(FICHIER_CONFIG, "w", encoding="utf-8") as f:
         json.dump(data_a_sauver, f, indent=4, ensure_ascii=False)
+
 
 def charger_boutiques_serveurs():
     """Charge les articles de boutique de chaque serveur depuis le fichier JSON."""
@@ -56,6 +58,7 @@ def charger_boutiques_serveurs():
             return boutiques
     except (json.JSONDecodeError, OSError, ValueError):
         return {}
+
 
 def sauvegarder_boutiques_serveurs(boutiques_dict):
     """Enregistre les boutiques de chaque serveur dans le fichier JSON."""
@@ -216,6 +219,7 @@ def verifier_promo_article(article, boutiques_dict=None):
         if boutiques_dict is not None:
             sauvegarder_boutiques_serveurs(boutiques_dict)
 
+
 def calculer_prix_final(article, boutiques_dict=None):
     verifier_promo_article(article, boutiques_dict)
     prix_base = article["prix"]
@@ -224,6 +228,7 @@ def calculer_prix_final(article, boutiques_dict=None):
         montant_enleve = round(prix_base * (promo / 100))
         return max(0, prix_base - montant_enleve)
     return prix_base
+
 
 def formater_temps_restant(expiration):
     if not expiration:
@@ -240,6 +245,7 @@ def formater_temps_restant(expiration):
     if heures > 0:
         return f"{heures}h {minutes}m"
     return f"{max(1, minutes)}m"
+
 
 def est_quete_validee(bot_instance, user_id, quete):
     """Vérifie si l'utilisateur a déjà validé cette quête (cooldown ou unique)."""
@@ -759,7 +765,7 @@ class PanneauBoutiqueView(discord.ui.View):
         solde_user = self.bot_instance.user_money.get(interaction.user.id, 0)
 
         embed = discord.Embed(
-            title="Bienvenue dans la boutique officielle",
+            title="Catalogue de la boutique",
             description=f"💰 Ton solde actuel : **{solde_user} pièces d'or**\nSélectionne un article dans le menu déroulant ci-dessous pour l'acheter !",
             color=discord.Color.purple()
         )
@@ -813,6 +819,7 @@ class PanneauBoutiqueView(discord.ui.View):
 
 # CRÉATION DE L'OBJET BOT EN PREMIER
 bot = MarcoBot()
+
 
 @bot.event
 async def on_ready():
@@ -1048,6 +1055,7 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
         view = DynamicQueteView(bot)
         await interaction.response.send_message(content=content_text, embed=embed, view=view, allowed_mentions=allowed)
 
+
 @bot.tree.command(name="ajouter_quete", description="[Admin] Ajouter une quête (chat ou vocal).")
 @app_commands.describe(
     titre="Titre",
@@ -1087,6 +1095,7 @@ async def ajouter_quete(
 
     mode = "renouvelable toutes les 24h" if renouvelable_24h else "unique (1 seule fois par membre)"
     await interaction.response.send_message(f"✅ Quête **{titre}** ({type_quete}, {mode}) ajoutée avec succès !", ephemeral=True)
+
 
 @bot.tree.command(name="supprimer_quete", description="[Admin] Supprimer une quête.")
 @app_commands.describe(numero="Numéro de la quête")
@@ -1135,6 +1144,7 @@ class QuizView(discord.ui.View):
                 await interaction.response.send_message("❌ Mauvaise réponse !", ephemeral=True)
         return button_callback
 
+
 @bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une nouvelle question au quiz.")
 @app_commands.describe(
     question="La question du quiz",
@@ -1176,6 +1186,7 @@ async def ajouter_quiz(
         ephemeral=True
     )
 
+
 @bot.tree.command(name="quiz", description="Lancer un quiz.")
 @app_commands.describe(role_a_mentionner="Rôle optionnel à mentionner")
 async def quiz(interaction: discord.Interaction, role_a_mentionner: discord.Role = None):
@@ -1205,6 +1216,7 @@ async def ajouter_carte(interaction: discord.Interaction, nom: str, rarete: str,
     bot.cartes_list.append({"nom": nom, "rarete": rarete.capitalize(), "description": description, "image": lien_image})
     await interaction.response.send_message(f"🃏 Carte **{nom}** ajoutée !", ephemeral=True)
 
+
 @bot.tree.command(name="tirer_carte", description="Tirer ta carte quotidienne (24h).")
 async def tirer_carte(interaction: discord.Interaction):
     if not bot.cartes_list:
@@ -1233,6 +1245,7 @@ async def tirer_carte(interaction: discord.Interaction):
     embed.set_image(url=carte["image"])
     await interaction.response.send_message(embed=embed)
 
+
 @bot.tree.command(name="inventaire", description="Voir ton inventaire.")
 async def inventaire(interaction: discord.Interaction):
     user_inv = bot.user_inventories.get(interaction.user.id, [])
@@ -1255,6 +1268,7 @@ async def solde(interaction: discord.Interaction, membre: discord.Member = None)
     or_actuel = bot.user_money.get(cible.id, 0)
     embed = discord.Embed(title=f"💰 Portefeuille de {cible.name}", description=f"**{or_actuel} pièces d'or**", color=discord.Color.gold())
     await interaction.response.send_message(embed=embed)
+
 
 @bot.tree.command(name="top_or", description="Afficher le classement des membres les plus riches du serveur.")
 async def top_or(interaction: discord.Interaction):
@@ -1279,6 +1293,7 @@ async def top_or(interaction: discord.Interaction):
 
     await interaction.response.send_message(embed=embed)
 
+
 @bot.tree.command(name="donner_or", description="[Admin] Ajouter des pièces d'or à un membre.")
 @app_commands.describe(membre="Membre qui reçoit l'or", montant="Nombre de pièces d'or à ajouter")
 @app_commands.default_permissions(administrator=True)
@@ -1294,6 +1309,7 @@ async def donner_or(interaction: discord.Interaction, membre: discord.Member, mo
         f"✅ **{montant} pièces d'or** ont été ajoutées à {membre.mention} (Nouveau solde : **{nouveau_solde} pièces d'or**).",
         ephemeral=True
     )
+
 
 @bot.tree.command(name="retirer_or", description="[Admin] Retirer des pièces d'or à un membre.")
 @app_commands.describe(membre="Membre à qui retirer l'or", montant="Nombre de pièces d'or à retirer")
@@ -1313,6 +1329,7 @@ async def retirer_or(interaction: discord.Interaction, membre: discord.Member, m
         ephemeral=True
     )
 
+
 @bot.tree.command(name="definir_or", description="[Admin] Fixer exactement le montant d'or d'un membre.")
 @app_commands.describe(membre="Membre concerné", montant="Nouveau solde exact en pièces d'or")
 @app_commands.default_permissions(administrator=True)
@@ -1327,6 +1344,7 @@ async def definir_or(interaction: discord.Interaction, membre: discord.Member, m
         f"⚙️ Le solde de {membre.mention} a été fixé à **{montant} pièces d'or**.",
         ephemeral=True
     )
+
 
 @bot.tree.command(name="work", description="Travailler pour gagner un peu d'or (toutes les 6h).")
 async def work(interaction: discord.Interaction):
@@ -1344,6 +1362,7 @@ async def work(interaction: discord.Interaction):
 
     embed = discord.Embed(title="💼 Travail accompli !", description=f"Tu as gagné **{gain} pièces d'or** !", color=discord.Color.green())
     await interaction.response.send_message(embed=embed)
+
 
 @bot.tree.command(name="pile_ou_face", description="Parier de l'or.")
 @app_commands.choices(choix=[app_commands.Choice(name="Pile", value="Pile"), app_commands.Choice(name="Face", value="Face")])
