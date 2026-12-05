@@ -139,7 +139,6 @@ class MarcoBot(commands.Bot):
             }
         ]
 
-        # Chaque serveur possède sa propre boutique vide au départ, créée par ses admins
         self.boutiques_serveurs = charger_boutiques_serveurs()
 
         self.roles_temporaires = []
@@ -148,13 +147,11 @@ class MarcoBot(commands.Bot):
         self.user_money = {}
         self.dernier_work = {}
 
-        # Suivi strict des quêtes : nécessite une acceptation explicite via bouton
         self.quetes_acceptees = set()
         self.dernieres_quetes = {}
         self.progression_messages = {}
         self.verrou_quetes = set()
 
-        # Configuré dynamiquement par chaque admin via /configuration
         self.salons_messages_serveurs = charger_config_serveurs()
 
     def get_boutique(self, guild_id: int) -> list:
@@ -166,8 +163,6 @@ class MarcoBot(commands.Bot):
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
         self.verifier_expirations.start()
-
-        # Synchronisation globale sans aucun ID codé en dur
         await self.tree.sync()
         print("Commandes synchronisées globalement !")
 
@@ -176,7 +171,6 @@ class MarcoBot(commands.Bot):
         """Vérifie chaque minute les rôles temporaires expirés ET les promotions expirées."""
         maintenant = datetime.now()
 
-        # 1. Rôles temporaires expirés
         a_conserver = []
         for item in self.roles_temporaires:
             if maintenant >= item["expiration"]:
@@ -194,7 +188,6 @@ class MarcoBot(commands.Bot):
                 a_conserver.append(item)
         self.roles_temporaires = a_conserver
 
-        # 2. Promotions expirées sur chaque serveur
         modifie = False
         for articles in self.boutiques_serveurs.values():
             for article in articles:
@@ -263,18 +256,45 @@ def est_quete_validee(bot_instance, user_id, quete):
 
 
 # ==========================================
-# MODALS ADMIN POUR /configuration
+# MODALS & SÉLECTEURS ADMIN POUR /configuration
 # ==========================================
 
-class ConfigAjouterObjetModal(discord.ui.Modal, title="➕ Ajouter un article à la boutique"):
-    nom = discord.ui.TextInput(label="Nom de l'article", placeholder="Ex: Badge VIP", max_length=80)
-    description = discord.ui.TextInput(label="Description", style=discord.TextStyle.paragraph, max_length=250)
-    prix = discord.ui.TextInput(label="Prix en pièces d'or", placeholder="Ex: 150", max_length=10)
-
-    def __init__(self, bot_instance, guild_id: int):
-        super().__init__()
+class ConfigAjouterObjetModal(discord.ui.Modal):
+    def __init__(self, bot_instance, guild_id: int, type_recompense: str, role_choisi: discord.Role = None):
+        titres_modal = {
+            "role_illimite": "♾️ Nouvel article : Rôle illimité",
+            "role_limite": "⏳ Nouvel article : Rôle limité",
+            "objet": "🎒 Nouvel article : Objet virtuel",
+            "or": "💰 Nouvel article : Argent bonus"
+        }
+        super().__init__(title=titres_modal.get(type_recompense, "➕ Nouvel article"))
         self.bot_instance = bot_instance
         self.guild_id = guild_id
+        self.type_recompense = type_recompense
+        self.role_choisi = role_choisi
+
+        self.nom = discord.ui.TextInput(label="Nom de l'article", placeholder="Ex: Rôle VIP", max_length=80)
+        self.description = discord.ui.TextInput(label="Description", style=discord.TextStyle.paragraph, max_length=250)
+        self.prix = discord.ui.TextInput(label="Prix en pièces d'or", placeholder="Ex: 150", max_length=10)
+
+        self.add_item(self.nom)
+        self.add_item(self.description)
+        self.add_item(self.prix)
+
+        if self.type_recompense == "role_limite":
+            self.duree_input = discord.ui.TextInput(
+                label="Durée (ex: 30m, 2h ou 7j)",
+                placeholder="Ex: 24h ou 7j ou 30m",
+                max_length=15
+            )
+            self.add_item(self.duree_input)
+        elif self.type_recompense == "or":
+            self.bonus_or_input = discord.ui.TextInput(
+                label="Montant d'argent bonus reçu",
+                placeholder="Ex: 500",
+                max_length=10
+            )
+            self.add_item(self.bonus_or_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -285,6 +305,48 @@ class ConfigAjouterObjetModal(discord.ui.Modal, title="➕ Ajouter un article à
             await interaction.response.send_message("❌ Le prix doit être un nombre entier supérieur à 0.", ephemeral=True)
             return
 
+        duree_totale_minutes = None
+        duree_affichage = None
+        bonus_or_val = 0
+
+        if self.type_recompense == "role_limite":
+            texte_duree = self.duree_input.value.strip().lower()
+            try:
+                if texte_duree.endswith("m"):
+                    val = int(texte_duree[:-1].strip())
+                    duree_totale_minutes = val
+                    duree_affichage = f"{val} minute(s)"
+                elif texte_duree.endswith("h"):
+                    val = int(texte_duree[:-1].strip())
+                    duree_totale_minutes = val * 60
+                    duree_affichage = f"{val} heure(s)"
+                elif texte_duree.endswith("j") or texte_duree.endswith("d"):
+                    val = int(texte_duree[:-1].strip())
+                    duree_totale_minutes = val * 1440
+                    duree_affichage = f"{val} jour(s)"
+                else:
+                    # Par défaut en heures si l'admin met juste un chiffre
+                    val = int(texte_duree)
+                    duree_totale_minutes = val * 60
+                    duree_affichage = f"{val} heure(s)"
+                if val <= 0:
+                    raise ValueError
+            except ValueError:
+                await interaction.response.send_message(
+                    "❌ Format de durée invalide. Utilise par exemple `30m`, `2h` ou `7j`.",
+                    ephemeral=True
+                )
+                return
+
+        elif self.type_recompense == "or":
+            try:
+                bonus_or_val = int(self.bonus_or_input.value.strip())
+                if bonus_or_val <= 0:
+                    raise ValueError
+            except ValueError:
+                await interaction.response.send_message("❌ Le montant d'argent bonus doit être supérieur à 0.", ephemeral=True)
+                return
+
         boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
         boutique_serveur.append({
             "nom": self.nom.value.strip(),
@@ -292,18 +354,108 @@ class ConfigAjouterObjetModal(discord.ui.Modal, title="➕ Ajouter un article à
             "prix": prix_val,
             "promo_pourcent": 0,
             "promo_expiration": None,
-            "type_recompense": "objet",
-            "role_id": None,
-            "duree_totale_minutes": None,
-            "duree_affichage": None,
-            "bonus_or": 0
+            "type_recompense": self.type_recompense,
+            "role_id": self.role_choisi.id if self.role_choisi else None,
+            "duree_totale_minutes": duree_totale_minutes,
+            "duree_affichage": duree_affichage,
+            "bonus_or": bonus_or_val
         })
         sauvegarder_boutiques_serveurs(self.bot_instance.boutiques_serveurs)
 
+        resume_map = {
+            "role_illimite": f"♾️ Rôle illimité : {self.role_choisi.mention}" if self.role_choisi else "♾️ Rôle illimité",
+            "role_limite": f"⏳ Rôle limité : {self.role_choisi.mention} pendant **{duree_affichage}**" if self.role_choisi else "⏳ Rôle limité",
+            "objet": "🎒 Objet virtuel (inventaire)",
+            "or": f"💰 Argent bonus : **+{bonus_or_val} pièces d'or**"
+        }
+
         await interaction.response.send_message(
-            f"✅ Article **#{len(boutique_serveur)} - {self.nom.value.strip()}** (**{prix_val} or**) ajouté à la boutique !",
+            f"✅ Article **#{len(boutique_serveur)} - {self.nom.value.strip()}** (**{prix_val} or**) ajouté à la boutique !\n"
+            f"**Type :** {resume_map[self.type_recompense]}",
             ephemeral=True
         )
+
+
+class ConfigRoleArticleSelect(discord.ui.RoleSelect):
+    def __init__(self, bot_instance, guild_id: int, type_recompense: str):
+        super().__init__(
+            placeholder="🎭 Sélectionne le rôle à attribuer...",
+            min_values=1,
+            max_values=1
+        )
+        self.bot_instance = bot_instance
+        self.guild_id = guild_id
+        self.type_recompense = type_recompense
+
+    async def callback(self, interaction: discord.Interaction):
+        role_choisi = self.values[0]
+        await interaction.response.send_modal(
+            ConfigAjouterObjetModal(self.bot_instance, self.guild_id, self.type_recompense, role_choisi)
+        )
+
+
+class ConfigRoleArticleView(discord.ui.View):
+    def __init__(self, bot_instance, guild_id: int, type_recompense: str):
+        super().__init__(timeout=120.0)
+        self.add_item(ConfigRoleArticleSelect(bot_instance, guild_id, type_recompense))
+
+
+class ConfigTypeArticleSelect(discord.ui.Select):
+    def __init__(self, bot_instance, guild_id: int):
+        self.bot_instance = bot_instance
+        self.guild_id = guild_id
+        options = [
+            discord.SelectOption(
+                label="Rôle illimité",
+                description="Attribue un rôle de façon permanente à l'acheteur",
+                value="role_illimite",
+                emoji="♾️"
+            ),
+            discord.SelectOption(
+                label="Rôle limité",
+                description="Attribue un rôle pour une durée définie (minutes, heures, jours)",
+                value="role_limite",
+                emoji="⏳"
+            ),
+            discord.SelectOption(
+                label="Objet virtuel",
+                description="Ajoute un objet collector dans l'inventaire du membre",
+                value="objet",
+                emoji="🎒"
+            ),
+            discord.SelectOption(
+                label="Argent bonus",
+                description="Donne un coffre de pièces d'or à l'acheteur",
+                value="or",
+                emoji="💰"
+            )
+        ]
+        super().__init__(
+            placeholder="Choisis le type d'article à créer...",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        type_choisi = self.values[0]
+        if type_choisi in ["role_illimite", "role_limite"]:
+            libelle = "illimité" if type_choisi == "role_illimite" else "limité"
+            await interaction.response.send_message(
+                f"🎭 Choisis maintenant le rôle **{libelle}** à associer à cet article :",
+                view=ConfigRoleArticleView(self.bot_instance, self.guild_id, type_choisi),
+                ephemeral=True
+            )
+        else:
+            await interaction.response.send_modal(
+                ConfigAjouterObjetModal(self.bot_instance, self.guild_id, type_choisi)
+            )
+
+
+class ConfigTypeArticleView(discord.ui.View):
+    def __init__(self, bot_instance, guild_id: int):
+        super().__init__(timeout=120.0)
+        self.add_item(ConfigTypeArticleSelect(bot_instance, guild_id))
 
 
 class ConfigAjouterQuizModal(discord.ui.Modal, title="🧠 Ajouter une question de quiz"):
@@ -318,13 +470,6 @@ class ConfigAjouterQuizModal(discord.ui.Modal, title="🧠 Ajouter une question 
         self.bot_instance = bot_instance
 
     async def on_submit(self, interaction: discord.Interaction):
-        opts = [
-            self.option1.value.strip(),
-            self.option2.value.strip(),
-            self.option3.value.strip(),
-            self.option3.value.strip() if False else "Autre"
-        ]
-        # Permet 3 options + 1 option par défaut si l'admin veut aller vite, ou correspondance exacte
         options_propres = [self.option1.value.strip(), self.option2.value.strip(), self.option3.value.strip()]
         rep = self.bonne_reponse.value.strip()
         if rep not in options_propres:
@@ -465,7 +610,11 @@ class ConfigurationView(discord.ui.View):
     async def btn_ajouter_article(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.guild:
             return
-        await interaction.response.send_modal(ConfigAjouterObjetModal(self.bot_instance, interaction.guild.id))
+        await interaction.response.send_message(
+            "🛒 Quel type d'article veux-tu ajouter à la boutique ?",
+            view=ConfigTypeArticleView(self.bot_instance, interaction.guild.id),
+            ephemeral=True
+        )
 
     @discord.ui.button(label="🌟 Ajouter Quête", style=discord.ButtonStyle.blurple, row=1)
     async def btn_ajouter_quete(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -642,7 +791,7 @@ class PanneauBoutiqueView(discord.ui.View):
             elif type_rec == "or":
                 badge_recompense = f"\n💰 **Récompense :** +{article.get('bonus_or', 0)} pièces d'or"
             else:
-                badge_recompense = "\n🎒 **Récompense :** Objet collector dans l'inventaire"
+                badge_recompense = "\n🎒 **Récompense :** Objet virtuel dans l'inventaire"
 
             promo = article.get("promo_pourcent", 0)
             if promo > 0:
@@ -1238,14 +1387,14 @@ async def panneau_boutique(interaction: discord.Interaction):
     role_donne="Le rôle à donner (si rôle limité ou illimité)",
     duree_valeur="Nombre de minutes, d'heures ou de jours (ex: 30, 2, 7)",
     unite_duree="Choisis l'unité de temps (Minutes, Heures ou Jours)",
-    bonus_or="Montant d'or gagné (si Bonus d'Or)"
+    bonus_or="Montant d'or gagné (si Argent bonus)"
 )
 @app_commands.choices(
     type_recompense=[
         app_commands.Choice(name="♾️ Rôle à durée illimitée", value="role_illimite"),
         app_commands.Choice(name="⏳ Rôle à durée limitée", value="role_limite"),
-        app_commands.Choice(name="🎒 Objet Collector (Inventaire)", value="objet"),
-        app_commands.Choice(name="💰 Bonus d'Or", value="or")
+        app_commands.Choice(name="🎒 Objet virtuel (Inventaire)", value="objet"),
+        app_commands.Choice(name="💰 Argent bonus", value="or")
     ],
     unite_duree=[
         app_commands.Choice(name="Minutes", value="minutes"),
@@ -1321,9 +1470,9 @@ async def ajouter_objet_boutique(
     elif type_recompense == "role_limite":
         resume = f"⏳ Rôle temporaire : {role_donne.mention} pendant **{duree_affichage}**"
     elif type_recompense == "or":
-        resume = f"💰 Bonus de **{bonus_or} pièces d'or**"
+        resume = f"💰 Argent bonus : **{bonus_or} pièces d'or**"
     else:
-        resume = "🎒 Objet collector"
+        resume = "🎒 Objet virtuel"
 
     await interaction.response.send_message(
         f"✅ Article **#{len(boutique_serveur)} - {nom}** ajouté à la boutique de **{interaction.guild.name}** pour **{prix} pièces d'or** !\n**Récompense configurée :** {resume}",
