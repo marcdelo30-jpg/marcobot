@@ -14,10 +14,11 @@ intents.voice_states = True
 
 FICHIER_CONFIG = "config_serveurs.json"
 FICHIER_BOUTIQUES = "boutiques_serveurs.json"
+FICHIER_DONNEES = "donnees_marcobot.json"
 
 
 # ==========================================
-# SAUVEGARDE & CHARGEMENT JSON
+# SAUVEGARDE & CHARGEMENT JSON GLOBAL
 # ==========================================
 
 def charger_config_serveurs():
@@ -28,7 +29,7 @@ def charger_config_serveurs():
         with open(FICHIER_CONFIG, "r", encoding="utf-8") as f:
             data = json.load(f)
             return {int(guild_id): int(salon_id) for guild_id, salon_id in data.items()}
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, ValueError):
         return {}
 
 
@@ -75,11 +76,62 @@ def sauvegarder_boutiques_serveurs(boutiques_dict):
         json.dump(data_a_sauver, f, indent=4, ensure_ascii=False)
 
 
+def charger_donnees_globales():
+    """Charge toutes les données persistantes (or, inventaires, quêtes, quiz, cartes, cooldowns)."""
+    if not os.path.exists(FICHIER_DONNEES):
+        return {}
+    try:
+        with open(FICHIER_DONNEES, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def sauvegarder_donnees_globales(bot_instance):
+    """Sauvegarde toutes les données de jeu et d'administration dans donnees_marcobot.json."""
+    quetes_serialisees = []
+    for q in bot_instance.quetes_list:
+        copie = dict(q)
+        role_val = copie.get("role_mention")
+        if isinstance(role_val, discord.Role):
+            copie["role_mention"] = role_val.id
+        quetes_serialisees.append(copie)
+
+    roles_temp_serialises = []
+    for item in bot_instance.roles_temporaires:
+        copie = dict(item)
+        if isinstance(copie.get("expiration"), datetime):
+            copie["expiration"] = copie["expiration"].isoformat()
+        roles_temp_serialises.append(copie)
+
+    dernieres_quetes_serialisees = {
+        f"{uid}:{qid}": dt.isoformat()
+        for (uid, qid), dt in bot_instance.dernieres_quetes.items()
+    }
+
+    data = {
+        "user_money": {str(uid): montant for uid, montant in bot_instance.user_money.items()},
+        "user_inventories": {str(uid): inv for uid, inv in bot_instance.user_inventories.items()},
+        "quetes_list": quetes_serialisees,
+        "quiz_list": bot_instance.quiz_list,
+        "cartes_list": bot_instance.cartes_list,
+        "dernier_tirage": {str(uid): dt.isoformat() for uid, dt in bot_instance.dernier_tirage.items()},
+        "dernier_work": {str(uid): dt.isoformat() for uid, dt in bot_instance.dernier_work.items()},
+        "dernieres_quetes": dernieres_quetes_serialisees,
+        "roles_temporaires": roles_temp_serialises
+    }
+
+    with open(FICHIER_DONNEES, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+
+
 class MarcoBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=intents)
 
-        self.quetes_list = [
+        donnees = charger_donnees_globales()
+
+        quetes_par_defaut = [
             {
                 "id": "quete_chat_base",
                 "titre": "💬 Participer au chat",
@@ -101,7 +153,7 @@ class MarcoBot(commands.Bot):
             }
         ]
 
-        self.quiz_list = [
+        quiz_par_defaut = [
             {
                 "question": "Quel est le langage principal utilisé pour coder marcobot ?",
                 "options": ["Python", "JavaScript", "C++", "HTML"],
@@ -109,7 +161,7 @@ class MarcoBot(commands.Bot):
             }
         ]
 
-        self.cartes_list = [
+        cartes_par_defaut = [
             {
                 "nom": "Pikachu",
                 "rarete": "Commun",
@@ -142,20 +194,57 @@ class MarcoBot(commands.Bot):
             }
         ]
 
+        self.quetes_list = donnees.get("quetes_list", quetes_par_defaut)
+        self.quiz_list = donnees.get("quiz_list", quiz_par_defaut)
+        self.cartes_list = donnees.get("cartes_list", cartes_par_defaut)
+
         self.boutiques_serveurs = charger_boutiques_serveurs()
+        self.salons_messages_serveurs = charger_config_serveurs()
+
+        self.user_money = {
+            int(uid): int(montant)
+            for uid, montant in donnees.get("user_money", {}).items()
+        }
+        self.user_inventories = {
+            int(uid): inv
+            for uid, inv in donnees.get("user_inventories", {}).items()
+        }
+
+        self.dernier_tirage = {}
+        for uid, iso_str in donnees.get("dernier_tirage", {}).items():
+            try:
+                self.dernier_tirage[int(uid)] = datetime.fromisoformat(iso_str)
+            except ValueError:
+                pass
+
+        self.dernier_work = {}
+        for uid, iso_str in donnees.get("dernier_work", {}).items():
+            try:
+                self.dernier_work[int(uid)] = datetime.fromisoformat(iso_str)
+            except ValueError:
+                pass
+
+        self.dernieres_quetes = {}
+        for cle_str, iso_str in donnees.get("dernieres_quetes", {}).items():
+            try:
+                uid_str, qid = cle_str.split(":", 1)
+                self.dernieres_quetes[(int(uid_str), qid)] = datetime.fromisoformat(iso_str)
+            except ValueError:
+                pass
 
         self.roles_temporaires = []
-        self.user_inventories = {}
-        self.dernier_tirage = {}
-        self.user_money = {}
-        self.dernier_work = {}
+        for item in donnees.get("roles_temporaires", []):
+            try:
+                copie = dict(item)
+                if isinstance(copie.get("expiration"), str):
+                    copie["expiration"] = datetime.fromisoformat(copie["expiration"])
+                self.roles_temporaires.append(copie)
+            except ValueError:
+                pass
 
         self.quetes_acceptees = set()
-        self.dernieres_quetes = {}
         self.progression_messages = {}
         self.verrou_quetes = set()
-
-        self.salons_messages_serveurs = charger_config_serveurs()
 
     def get_boutique(self, guild_id: int) -> list:
         """Retourne la liste des articles de la boutique du serveur donné."""
@@ -175,8 +264,10 @@ class MarcoBot(commands.Bot):
         maintenant = datetime.now()
 
         a_conserver = []
+        roles_modifies = False
         for item in self.roles_temporaires:
             if maintenant >= item["expiration"]:
+                roles_modifies = True
                 guild = self.get_guild(item["guild_id"])
                 if guild:
                     member = guild.get_member(item["user_id"])
@@ -189,17 +280,20 @@ class MarcoBot(commands.Bot):
                             pass
             else:
                 a_conserver.append(item)
-        self.roles_temporaires = a_conserver
 
-        modifie = False
+        if roles_modifies:
+            self.roles_temporaires = a_conserver
+            sauvegarder_donnees_globales(self)
+
+        promo_modifiee = False
         for articles in self.boutiques_serveurs.values():
             for article in articles:
                 exp_promo = article.get("promo_expiration")
                 if article.get("promo_pourcent", 0) > 0 and exp_promo and maintenant >= exp_promo:
                     article["promo_pourcent"] = 0
                     article["promo_expiration"] = None
-                    modifie = True
-        if modifie:
+                    promo_modifiee = True
+        if promo_modifiee:
             sauvegarder_boutiques_serveurs(self.boutiques_serveurs)
 
     @verifier_expirations.before_loop
@@ -485,6 +579,7 @@ class ConfigAjouterQuizModal(discord.ui.Modal, title="🧠 Ajouter une question 
             "options": options_propres[:4],
             "reponse": rep
         })
+        sauvegarder_donnees_globales(self.bot_instance)
 
         await interaction.response.send_message(
             f"✅ Quiz ajouté : **{self.question.value.strip()}** (Réponse : **{rep}**).",
@@ -528,6 +623,7 @@ class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête")
             "role_mention": None,
             "type": type_clean
         })
+        sauvegarder_donnees_globales(self.bot_instance)
 
         await interaction.response.send_message(
             f"✅ Quête **{self.titre.value.strip()}** ({type_clean}, +{gain} or) ajoutée !",
@@ -553,6 +649,8 @@ class ConfigGererOrModal(discord.ui.Modal, title="💰 Donner ou retirer de l'or
 
         nouveau_solde = max(0, self.bot_instance.user_money.get(uid, 0) + delta)
         self.bot_instance.user_money[uid] = nouveau_solde
+        sauvegarder_donnees_globales(self.bot_instance)
+
         await interaction.response.send_message(
             f"✅ Solde de `<@{uid}>` mis à jour : **{nouveau_solde} pièces d'or**.",
             ephemeral=True
@@ -738,6 +836,8 @@ class ArticleBoutiqueSelect(discord.ui.Select):
             "image": "https://images.unsplash.com/photo-1513151233558-d860c5398176?w=500"
         })
 
+        sauvegarder_donnees_globales(self.bot_instance)
+
         await interaction.response.send_message(
             f"🎉 Achat validé : **{article['nom']}** pour **{prix_a_payer} pièces d'or** !{details_rec}",
             ephemeral=True
@@ -906,6 +1006,7 @@ async def on_message(message):
 
                 recompense = quete["recompense_or"]
                 bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
+                sauvegarder_donnees_globales(bot)
 
                 try:
                     target_channel = get_bot_message_channel(message.guild, message.channel)
@@ -948,6 +1049,7 @@ async def on_voice_state_update(member, before, after):
 
                 recompense = quete["recompense_or"]
                 bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
+                sauvegarder_donnees_globales(bot)
 
                 try:
                     target_channel = get_bot_message_channel(after.channel.guild, after.channel.guild.system_channel)
@@ -1089,9 +1191,10 @@ async def ajouter_quete(
         "recompense_or": recompense_or,
         "objectif_messages": max(1, objectif_messages),
         "cooldown_heures": 24 if renouvelable_24h else 0,
-        "role_mention": role_a_mentionner,
+        "role_mention": role_a_mentionner.id if role_a_mentionner else None,
         "type": type_quete
     })
+    sauvegarder_donnees_globales(bot)
 
     mode = "renouvelable toutes les 24h" if renouvelable_24h else "unique (1 seule fois par membre)"
     await interaction.response.send_message(f"✅ Quête **{titre}** ({type_quete}, {mode}) ajoutée avec succès !", ephemeral=True)
@@ -1105,6 +1208,7 @@ async def supprimer_quete(interaction: discord.Interaction, numero: int):
     index = numero - 1
     if 0 <= index < len(bot.quetes_list):
         quete_supprimee = bot.quetes_list.pop(index)
+        sauvegarder_donnees_globales(bot)
         await interaction.response.send_message(f"🗑️ Quête **#{numero} - {quete_supprimee['titre']}** supprimée !", ephemeral=True)
     else:
         await interaction.response.send_message("❌ Numéro invalide.", ephemeral=True)
@@ -1180,6 +1284,7 @@ async def ajouter_quiz(
         "options": options,
         "reponse": reponse_clean
     })
+    sauvegarder_donnees_globales(bot)
 
     await interaction.response.send_message(
         f"✅ Quiz ajouté avec succès !\n**Question :** {question.strip()}\n**Bonne réponse :** {reponse_clean}",
@@ -1214,6 +1319,7 @@ async def quiz(interaction: discord.Interaction, role_a_mentionner: discord.Role
 @app_commands.checks.has_permissions(administrator=True)
 async def ajouter_carte(interaction: discord.Interaction, nom: str, rarete: str, description: str, lien_image: str):
     bot.cartes_list.append({"nom": nom, "rarete": rarete.capitalize(), "description": description, "image": lien_image})
+    sauvegarder_donnees_globales(bot)
     await interaction.response.send_message(f"🃏 Carte **{nom}** ajoutée !", ephemeral=True)
 
 
@@ -1240,6 +1346,7 @@ async def tirer_carte(interaction: discord.Interaction):
 
     carte = random.choice(bot.cartes_list)
     bot.user_inventories[user_id].append(carte)
+    sauvegarder_donnees_globales(bot)
 
     embed = discord.Embed(title=f"🎴 Tirage de {interaction.user.name} : {carte['nom']}", description=f"**Rareté :** {carte['rarete']}\n{carte['description']}", color=discord.Color.gold())
     embed.set_image(url=carte["image"])
@@ -1304,6 +1411,7 @@ async def donner_or(interaction: discord.Interaction, membre: discord.Member, mo
         return
 
     bot.user_money[membre.id] = bot.user_money.get(membre.id, 0) + montant
+    sauvegarder_donnees_globales(bot)
     nouveau_solde = bot.user_money[membre.id]
     await interaction.response.send_message(
         f"✅ **{montant} pièces d'or** ont été ajoutées à {membre.mention} (Nouveau solde : **{nouveau_solde} pièces d'or**).",
@@ -1323,6 +1431,7 @@ async def retirer_or(interaction: discord.Interaction, membre: discord.Member, m
     solde_actuel = bot.user_money.get(membre.id, 0)
     nouveau_solde = max(0, solde_actuel - montant)
     bot.user_money[membre.id] = nouveau_solde
+    sauvegarder_donnees_globales(bot)
 
     await interaction.response.send_message(
         f"🗑️ **{montant} pièces d'or** ont été retirées à {membre.mention} (Nouveau solde : **{nouveau_solde} pièces d'or**).",
@@ -1340,6 +1449,7 @@ async def definir_or(interaction: discord.Interaction, membre: discord.Member, m
         return
 
     bot.user_money[membre.id] = montant
+    sauvegarder_donnees_globales(bot)
     await interaction.response.send_message(
         f"⚙️ Le solde de {membre.mention} a été fixé à **{montant} pièces d'or**.",
         ephemeral=True
@@ -1359,6 +1469,7 @@ async def work(interaction: discord.Interaction):
     bot.dernier_work[user_id] = maintenant
     gain = random.randint(5, 25)
     bot.user_money[user_id] = bot.user_money.get(user_id, 0) + gain
+    sauvegarder_donnees_globales(bot)
 
     embed = discord.Embed(title="💼 Travail accompli !", description=f"Tu as gagné **{gain} pièces d'or** !", color=discord.Color.green())
     await interaction.response.send_message(embed=embed)
@@ -1381,6 +1492,7 @@ async def pile_ou_face(interaction: discord.Interaction, choix: str, mise: int):
         bot.user_money[user_id] -= mise
         embed = discord.Embed(title="😢 Perdu...", description=f"C'était **{resultat}**... Tu perds -{mise} pièces.", color=discord.Color.red())
 
+    sauvegarder_donnees_globales(bot)
     await interaction.response.send_message(embed=embed)
 
 
