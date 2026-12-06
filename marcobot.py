@@ -1215,38 +1215,53 @@ async def supprimer_quete(interaction: discord.Interaction, numero: int):
 
 
 # ==========================================
-# 2. GESTION DES QUIZ (AVEC /ajouter_quiz)
+# 2. GESTION DES QUIZ (SÉLECTIONNEUR DÉROULANT)
 # ==========================================
 
-class QuizView(discord.ui.View):
+class QuizSelect(discord.ui.Select):
     def __init__(self, options, bonne_reponse, question):
-        super().__init__(timeout=60.0)
         self.bonne_reponse = bonne_reponse
         self.question = question
         self.quiz_fini = False
 
-        for option in options:
-            button = discord.ui.Button(label=option, style=discord.ButtonStyle.blurple)
-            button.callback = self.create_callback(option)
-            self.add_item(button)
+        lettres = ["🇦", "🇧", "🇨", "🇩"]
+        select_options = [
+            discord.SelectOption(
+                label=opt[:100],
+                value=opt[:100],
+                emoji=lettres[i] if i < len(lettres) else "❓"
+            )
+            for i, opt in enumerate(options[:25])
+        ]
 
-    def create_callback(self, option_choisie):
-        async def button_callback(interaction: discord.Interaction):
-            if self.quiz_fini:
-                await interaction.response.send_message("❌ Ce quiz est déjà terminé !", ephemeral=True)
-                return
+        super().__init__(
+            placeholder="Choisis ta réponse...",
+            min_values=1,
+            max_values=1,
+            options=select_options
+        )
 
-            if option_choisie == self.bonne_reponse:
-                self.quiz_fini = True
-                for child in self.children:
-                    child.disabled = True
-                await interaction.response.edit_message(
-                    content=f"🎉 Bravo {interaction.user.mention} ! C'était la bonne réponse (**{self.bonne_reponse}**) !",
-                    view=self
-                )
-            else:
-                await interaction.response.send_message("❌ Mauvaise réponse !", ephemeral=True)
-        return button_callback
+    async def callback(self, interaction: discord.Interaction):
+        if self.quiz_fini:
+            await interaction.response.send_message("❌ Ce quiz est déjà terminé !", ephemeral=True)
+            return
+
+        option_choisie = self.values[0]
+        if option_choisie == self.bonne_reponse:
+            self.quiz_fini = True
+            self.disabled = True
+            await interaction.response.edit_message(
+                content=f"🎉 Bravo {interaction.user.mention} ! C'était la bonne réponse (**{self.bonne_reponse}**) !",
+                view=self.view
+            )
+        else:
+            await interaction.response.send_message("❌ Mauvaise réponse ! Essaie encore.", ephemeral=True)
+
+
+class QuizView(discord.ui.View):
+    def __init__(self, options, bonne_reponse, question):
+        super().__init__(timeout=60.0)
+        self.add_item(QuizSelect(options, bonne_reponse, question))
 
 
 @bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une nouvelle question au quiz.")
@@ -1300,7 +1315,11 @@ async def quiz(interaction: discord.Interaction, role_a_mentionner: discord.Role
         return
 
     q_data = random.choice(bot.quiz_list)
-    embed = discord.Embed(title="🧠 Quiz du serveur !", description=f"**{q_data['question']}**", color=discord.Color.blue())
+    embed = discord.Embed(
+        title="🧠 Quiz du serveur !",
+        description=f"**{q_data['question']}**\n\nSélectionne la bonne réponse dans le menu ci-dessous !",
+        color=discord.Color.blue()
+    )
     view = QuizView(q_data["options"], q_data["reponse"], q_data["question"])
 
     content_text = f"{role_a_mentionner.mention} 🧠 **Nouveau Quiz disponible !**" if role_a_mentionner else None
