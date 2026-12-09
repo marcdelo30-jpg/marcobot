@@ -5,6 +5,7 @@ import os
 import json
 import random
 import uuid
+import unicodedata
 from datetime import datetime, timedelta
 
 intents = discord.Intents.default()
@@ -15,6 +16,19 @@ intents.voice_states = True
 FICHIER_CONFIG = "config_serveurs.json"
 FICHIER_BOUTIQUES = "boutiques_serveurs.json"
 FICHIER_DONNEES = "donnees_marcobot.json"
+
+
+# ==========================================
+# NORMALISATION DE TEXTE POUR LE QUIZ CHAT
+# ==========================================
+
+def normaliser_texte(texte: str) -> str:
+    """Met en minuscules, supprime les accents et les espaces superflus."""
+    texte_sans_accents = "".join(
+        c for c in unicodedata.normalize("NFD", texte.strip().lower())
+        if unicodedata.category(c) != "Mn"
+    )
+    return " ".join(texte_sans_accents.split())
 
 
 # ==========================================
@@ -156,8 +170,8 @@ class MarcoBot(commands.Bot):
         quiz_par_defaut = [
             {
                 "question": "Quel est le langage principal utilisé pour coder marcobot ?",
-                "options": ["Python", "JavaScript", "C++", "HTML"],
-                "reponse": "Python"
+                "reponse": "Python",
+                "recompense_or": 50
             }
         ]
 
@@ -196,6 +210,8 @@ class MarcoBot(commands.Bot):
 
         self.quetes_list = donnees.get("quetes_list", quetes_par_defaut)
         self.quiz_list = donnees.get("quiz_list", quiz_par_defaut)
+        for q in self.quiz_list:
+            q.setdefault("recompense_or", 50)
         self.cartes_list = donnees.get("cartes_list", cartes_par_defaut)
 
         self.boutiques_serveurs = charger_boutiques_serveurs()
@@ -245,6 +261,9 @@ class MarcoBot(commands.Bot):
         self.quetes_acceptees = set()
         self.progression_messages = {}
         self.verrou_quetes = set()
+
+        # Quiz actifs par salon : {channel_id: {"question": str, "reponse": str, "recompense_or": int}}
+        self.quiz_actifs = {}
 
     def get_boutique(self, guild_id: int) -> list:
         """Retourne la liste des articles de la boutique du serveur donné."""
@@ -558,33 +577,85 @@ class ConfigTypeArticleView(discord.ui.View):
 
 
 class ConfigAjouterQuizModal(discord.ui.Modal, title="🧠 Ajouter une question de quiz"):
-    question = discord.ui.TextInput(label="Question", max_length=200)
-    option1 = discord.ui.TextInput(label="Option 1", max_length=80)
-    option2 = discord.ui.TextInput(label="Option 2", max_length=80)
-    option3 = discord.ui.TextInput(label="Option 3", max_length=80)
-    bonne_reponse = discord.ui.TextInput(label="Bonne réponse (identique à l'une des options)", max_length=80)
+    question = discord.ui.TextInput(
+        label="Question du quiz",
+        placeholder="Ex: Quelle est la capitale du Togo ?",
+        max_length=250
+    )
+    bonne_reponse = discord.ui.TextInput(
+        label="Bonne réponse attendue dans le chat",
+        placeholder="Ex: Lomé",
+        max_length=100
+    )
+    recompense_or = discord.ui.TextInput(
+        label="Récompense en pièces d'or",
+        placeholder="Ex: 100",
+        default="50",
+        max_length=10
+    )
 
     def __init__(self, bot_instance):
         super().__init__()
         self.bot_instance = bot_instance
 
     async def on_submit(self, interaction: discord.Interaction):
-        options_propres = [self.option1.value.strip(), self.option2.value.strip(), self.option3.value.strip()]
-        rep = self.bonne_reponse.value.strip()
-        if rep not in options_propres:
-            options_propres.append(rep)
+        q_clean = self.question.value.strip()
+        rep_clean = self.bonne_reponse.value.strip()
+        try:
+            gain = int(self.recompense_or.value.strip())
+            if gain <= 0:
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message("❌ La récompense en pièces d'or doit être un nombre supérieur à 0.", ephemeral=True)
+            return
 
         self.bot_instance.quiz_list.append({
-            "question": self.question.value.strip(),
-            "options": options_propres[:4],
-            "reponse": rep
+            "question": q_clean,
+            "reponse": rep_clean,
+            "recompense_or": gain
         })
         sauvegarder_donnees_globales(self.bot_instance)
 
         await interaction.response.send_message(
-            f"✅ Quiz ajouté : **{self.question.value.strip()}** (Réponse : **{rep}**).",
+            f"✅ Quiz ajouté et sauvegardé (Numéro **#{len(self.bot_instance.quiz_list)}**) !\n"
+            f"**Question :** {q_clean}\n"
+            f"**Réponse attendue :** `{rep_clean}`\n"
+            f"**Récompense :** 🪙 **{gain} pièces d'or**",
             ephemeral=True
         )
+
+
+class ConfigSupprimerQuizModal(discord.ui.Modal, title="🗑️ Supprimer un quiz"):
+    numero_input = discord.ui.TextInput(
+        label="Numéro du quiz à supprimer (voir /liste_quiz)",
+        placeholder="Ex: 1",
+        max_length=5
+    )
+
+    def __init__(self, bot_instance):
+        super().__init__()
+        self.bot_instance = bot_instance
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            numero = int(self.numero_input.value.strip())
+        except ValueError:
+            await interaction.response.send_message("❌ Numéro invalide.", ephemeral=True)
+            return
+
+        index = numero - 1
+        if 0 <= index < len(self.bot_instance.quiz_list):
+            quiz_supprime = self.bot_instance.quiz_list.pop(index)
+            sauvegarder_donnees_globales(self.bot_instance)
+            await interaction.response.send_message(
+                f"🗑️ Quiz **#{numero}** supprimé : **{quiz_supprime['question']}**",
+                ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                f"❌ Numéro invalide. Il y a actuellement **{len(self.bot_instance.quiz_list)}** quiz enregistré(s).",
+                ephemeral=True
+            )
 
 
 class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête"):
@@ -726,6 +797,10 @@ class ConfigurationView(discord.ui.View):
     @discord.ui.button(label="🧠 Ajouter Quiz", style=discord.ButtonStyle.blurple, row=2)
     async def btn_ajouter_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ConfigAjouterQuizModal(self.bot_instance))
+
+    @discord.ui.button(label="🗑️ Supprimer Quiz", style=discord.ButtonStyle.red, row=2)
+    async def btn_supprimer_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ConfigSupprimerQuizModal(self.bot_instance))
 
     @discord.ui.button(label="💰 Ajuster Or", style=discord.ButtonStyle.secondary, row=2)
     async def btn_ajuster_or(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -975,7 +1050,7 @@ async def configuration(interaction: discord.Interaction):
 
 
 # ==========================================
-# 0A. ÉCOUTEUR DE MESSAGES (QUÊTE CHAT)
+# 0A. ÉCOUTEUR DE MESSAGES (DÉTECTION QUIZ + QUÊTE CHAT)
 # ==========================================
 @bot.event
 async def on_message(message):
@@ -983,7 +1058,32 @@ async def on_message(message):
         return
 
     user_id = message.author.id
+    channel_id = message.channel.id
 
+    # 1. Détection de la bonne réponse au quiz en cours dans ce salon
+    if channel_id in bot.quiz_actifs:
+        quiz_en_cours = bot.quiz_actifs[channel_id]
+        if normaliser_texte(message.content) == normaliser_texte(quiz_en_cours["reponse"]):
+            quiz_gagne = bot.quiz_actifs.pop(channel_id)
+            recompense = quiz_gagne.get("recompense_or", 50)
+            reponse_officielle = quiz_gagne["reponse"]
+
+            bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
+            sauvegarder_donnees_globales(bot)
+            nouveau_solde = bot.user_money[user_id]
+
+            embed_gagnant = discord.Embed(
+                title="🎉 Bonne réponse trouvée !",
+                description=(
+                    f"Bravo {message.author.mention} ! La réponse attendue était bien **{reponse_officielle}**.\n\n"
+                    f"💰 Tu remportes directement **{recompense} pièces d'or** !\n"
+                    f"*(Nouveau solde : **{nouveau_solde} pièces d'or**)*"
+                ),
+                color=discord.Color.green()
+            )
+            await message.channel.send(embed=embed_gagnant)
+
+    # 2. Progression des quêtes chat acceptées
     for quete in bot.quetes_list:
         if quete.get("type") == "chat":
             cle_suivi = (user_id, quete["id"])
@@ -1215,117 +1315,151 @@ async def supprimer_quete(interaction: discord.Interaction, numero: int):
 
 
 # ==========================================
-# 2. GESTION DES QUIZ (SÉLECTIONNEUR DÉROULANT)
+# 2. GESTION DES QUIZ (DÉTECTION DANS LE CHAT + LISTE + SUPPRESSION)
 # ==========================================
 
-class QuizSelect(discord.ui.Select):
-    def __init__(self, options, bonne_reponse, question):
-        self.bonne_reponse = bonne_reponse
-        self.question = question
-        self.quiz_fini = False
-
-        lettres = ["🇦", "🇧", "🇨", "🇩"]
-        select_options = [
-            discord.SelectOption(
-                label=opt[:100],
-                value=opt[:100],
-                emoji=lettres[i] if i < len(lettres) else "❓"
-            )
-            for i, opt in enumerate(options[:25])
-        ]
-
-        super().__init__(
-            placeholder="Choisis ta réponse...",
-            min_values=1,
-            max_values=1,
-            options=select_options
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        if self.quiz_fini:
-            await interaction.response.send_message("❌ Ce quiz est déjà terminé !", ephemeral=True)
-            return
-
-        option_choisie = self.values[0]
-        if option_choisie == self.bonne_reponse:
-            self.quiz_fini = True
-            self.disabled = True
-            await interaction.response.edit_message(
-                content=f"🎉 Bravo {interaction.user.mention} ! C'était la bonne réponse (**{self.bonne_reponse}**) !",
-                view=self.view
-            )
-        else:
-            await interaction.response.send_message("❌ Mauvaise réponse ! Essaie encore.", ephemeral=True)
-
-
-class QuizView(discord.ui.View):
-    def __init__(self, options, bonne_reponse, question):
-        super().__init__(timeout=60.0)
-        self.add_item(QuizSelect(options, bonne_reponse, question))
-
-
-@bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une nouvelle question au quiz.")
+@bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une question de quiz avec sa réponse attendue et sa récompense.")
 @app_commands.describe(
-    question="La question du quiz",
-    option1="Choix de réponse 1",
-    option2="Choix de réponse 2",
-    option3="Choix de réponse 3",
-    option4="Choix de réponse 4",
-    bonne_reponse="La bonne réponse (doit correspondre exactement à l'une des 4 options)"
+    question="La question posée aux membres",
+    bonne_reponse="La réponse exacte attendue dans le chat",
+    recompense_or="Somme de pièces d'or gagnée par le premier membre qui trouve"
 )
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def ajouter_quiz(
     interaction: discord.Interaction,
     question: str,
-    option1: str,
-    option2: str,
-    option3: str,
-    option4: str,
-    bonne_reponse: str
+    bonne_reponse: str,
+    recompense_or: int
 ):
-    options = [option1.strip(), option2.strip(), option3.strip(), option4.strip()]
-    reponse_clean = bonne_reponse.strip()
+    q_clean = question.strip()
+    rep_clean = bonne_reponse.strip()
 
-    if reponse_clean not in options:
-        await interaction.response.send_message(
-            f"❌ La bonne réponse (**{reponse_clean}**) doit être identique à l'une des 4 options : {', '.join(options)}.",
-            ephemeral=True
-        )
+    if not q_clean or not rep_clean:
+        await interaction.response.send_message("❌ La question et la bonne réponse ne peuvent pas être vides.", ephemeral=True)
+        return
+
+    if recompense_or <= 0:
+        await interaction.response.send_message("❌ La récompense en pièces d'or doit être supérieure à 0.", ephemeral=True)
         return
 
     bot.quiz_list.append({
-        "question": question.strip(),
-        "options": options,
-        "reponse": reponse_clean
+        "question": q_clean,
+        "reponse": rep_clean,
+        "recompense_or": recompense_or
     })
     sauvegarder_donnees_globales(bot)
 
     await interaction.response.send_message(
-        f"✅ Quiz ajouté avec succès !\n**Question :** {question.strip()}\n**Bonne réponse :** {reponse_clean}",
+        f"✅ Quiz ajouté avec succès (Numéro **#{len(bot.quiz_list)}**) !\n"
+        f"**Question :** {q_clean}\n"
+        f"**Réponse attendue :** `{rep_clean}`\n"
+        f"**Récompense :** 🪙 **{recompense_or} pièces d'or**",
         ephemeral=True
     )
 
 
-@bot.tree.command(name="quiz", description="Lancer un quiz.")
-@app_commands.describe(role_a_mentionner="Rôle optionnel à mentionner")
-async def quiz(interaction: discord.Interaction, role_a_mentionner: discord.Role = None):
+@bot.tree.command(name="liste_quiz", description="[Admin] Afficher la liste des quiz enregistrés avec leurs numéros.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def liste_quiz(interaction: discord.Interaction):
     if not bot.quiz_list:
-        await interaction.response.send_message("❌ Aucun quiz disponible.", ephemeral=True)
+        await interaction.response.send_message(
+            "📭 Aucun quiz n'est enregistré pour le moment. Utilise `/ajouter_quiz` ou `/configuration` pour en créer !",
+            ephemeral=True
+        )
         return
 
-    q_data = random.choice(bot.quiz_list)
     embed = discord.Embed(
-        title="🧠 Quiz du serveur !",
-        description=f"**{q_data['question']}**\n\nSélectionne la bonne réponse dans le menu ci-dessous !",
+        title=f"🧠 Liste des Quiz enregistrés ({len(bot.quiz_list)})",
+        description="Utilise `/quiz numero:<n°>` pour en lancer un précis, ou `/supprimer_quiz numero:<n°>` pour en retirer un.",
         color=discord.Color.blue()
     )
-    view = QuizView(q_data["options"], q_data["reponse"], q_data["question"])
 
-    content_text = f"{role_a_mentionner.mention} 🧠 **Nouveau Quiz disponible !**" if role_a_mentionner else None
+    for idx, q in enumerate(bot.quiz_list[:25], start=1):
+        recompense = q.get("recompense_or", 50)
+        embed.add_field(
+            name=f"Quiz #{idx} — 🪙 {recompense} pièces d'or",
+            value=f"**Question :** {q['question']}\n**Réponse attendue :** `{q['reponse']}`",
+            inline=False
+        )
+
+    if len(bot.quiz_list) > 25:
+        embed.set_footer(text=f"Affichage des 25 premiers quiz sur {len(bot.quiz_list)}.")
+
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="supprimer_quiz", description="[Admin] Supprimer un quiz enregistré par son numéro.")
+@app_commands.describe(numero="Numéro du quiz à supprimer (voir /liste_quiz)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def supprimer_quiz(interaction: discord.Interaction, numero: int):
+    index = numero - 1
+    if 0 <= index < len(bot.quiz_list):
+        quiz_supprime = bot.quiz_list.pop(index)
+        sauvegarder_donnees_globales(bot)
+        await interaction.response.send_message(
+            f"🗑️ Quiz **#{numero}** supprimé avec succès : **{quiz_supprime['question']}**",
+            ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            f"❌ Numéro de quiz invalide (choisis un numéro entre **1** et **{len(bot.quiz_list)}**).",
+            ephemeral=True
+        )
+
+
+@bot.tree.command(name="quiz", description="Lancer un quiz dans le salon (le premier qui écrit la bonne réponse gagne l'or).")
+@app_commands.describe(
+    numero="Numéro précis d'un quiz (laisser vide pour un quiz aléatoire)",
+    role_a_mentionner="Rôle optionnel à mentionner"
+)
+async def quiz(interaction: discord.Interaction, numero: int = None, role_a_mentionner: discord.Role = None):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+
+    if not bot.quiz_list:
+        await interaction.response.send_message(
+            "❌ Aucun quiz disponible. Ajoute-en un avec `/ajouter_quiz` ou `/configuration` !",
+            ephemeral=True
+        )
+        return
+
+    if numero is not None:
+        index = numero - 1
+        if not (0 <= index < len(bot.quiz_list)):
+            await interaction.response.send_message(
+                f"❌ Numéro de quiz invalide (choisis entre **1** et **{len(bot.quiz_list)}**).",
+                ephemeral=True
+            )
+            return
+        q_data = bot.quiz_list[index]
+    else:
+        q_data = random.choice(bot.quiz_list)
+
+    recompense = q_data.get("recompense_or", 50)
+    bot.quiz_actifs[interaction.channel.id] = {
+        "question": q_data["question"],
+        "reponse": q_data["reponse"],
+        "recompense_or": recompense
+    }
+
+    embed = discord.Embed(
+        title="🧠 Quiz Event !",
+        description=(
+            f"**{q_data['question']}**\n\n"
+            f"💬 *Écris directement la bonne réponse dans ce salon !*\n"
+            f"🏆 **Récompense :** 🪙 **{recompense} pièces d'or** pour le premier qui trouve !"
+        ),
+        color=discord.Color.blue()
+    )
+
+    content_text = f"{role_a_mentionner.mention} 🧠 **Nouveau Quiz Event lancé !**" if role_a_mentionner else None
     allowed = discord.AllowedMentions(roles=True, everyone=True)
 
-    await interaction.response.send_message(content=content_text, embed=embed, view=view, allowed_mentions=allowed)
+    await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
 
 
 # ==========================================
