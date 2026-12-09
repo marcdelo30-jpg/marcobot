@@ -36,20 +36,38 @@ def normaliser_texte(texte: str) -> str:
 # ==========================================
 
 def charger_config_serveurs():
-    """Charge la configuration des salons depuis le fichier JSON."""
+    """Charge la configuration des salons (général et quiz) depuis le fichier JSON."""
     if not os.path.exists(FICHIER_CONFIG):
-        return {}
+        return {}, {}
     try:
         with open(FICHIER_CONFIG, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return {int(guild_id): int(salon_id) for guild_id, salon_id in data.items()}
+            salons_messages = {}
+            salons_quiz = {}
+            for guild_id_str, val in data.items():
+                gid = int(guild_id_str)
+                # Compatibilité avec l'ancien format (int direct)
+                if isinstance(val, int):
+                    salons_messages[gid] = val
+                elif isinstance(val, dict):
+                    if val.get("salon_messages"):
+                        salons_messages[gid] = int(val["salon_messages"])
+                    if val.get("salon_quiz"):
+                        salons_quiz[gid] = int(val["salon_quiz"])
+            return salons_messages, salons_quiz
     except (json.JSONDecodeError, OSError, ValueError):
-        return {}
+        return {}, {}
 
 
-def sauvegarder_config_serveurs(salons_dict):
+def sauvegarder_config_serveurs(salons_messages_dict, salons_quiz_dict):
     """Enregistre la configuration des salons dans le fichier JSON."""
-    data_a_sauver = {str(guild_id): salon_id for guild_id, salon_id in salons_dict.items()}
+    tous_gids = set(salons_messages_dict.keys()) | set(salons_quiz_dict.keys())
+    data_a_sauver = {}
+    for gid in tous_gids:
+        data_a_sauver[str(gid)] = {
+            "salon_messages": salons_messages_dict.get(gid),
+            "salon_quiz": salons_quiz_dict.get(gid)
+        }
     with open(FICHIER_CONFIG, "w", encoding="utf-8") as f:
         json.dump(data_a_sauver, f, indent=4, ensure_ascii=False)
 
@@ -215,7 +233,7 @@ class MarcoBot(commands.Bot):
         self.cartes_list = donnees.get("cartes_list", cartes_par_defaut)
 
         self.boutiques_serveurs = charger_boutiques_serveurs()
-        self.salons_messages_serveurs = charger_config_serveurs()
+        self.salons_messages_serveurs, self.salons_quiz_serveurs = charger_config_serveurs()
 
         self.user_money = {
             int(uid): int(montant)
@@ -732,30 +750,66 @@ class ConfigGererOrModal(discord.ui.Modal, title="💰 Donner ou retirer de l'or
 # VUE INTERACTIVE DE CONFIGURATION (/configuration)
 # ==========================================
 
+def generer_embed_configuration(bot_instance, guild: discord.Guild) -> discord.Embed:
+    salon_actuel_id = bot_instance.salons_messages_serveurs.get(guild.id)
+    salon_actuel = guild.get_channel(salon_actuel_id) if salon_actuel_id else None
+    etat_salon = salon_actuel.mention if salon_actuel else "*Aucun salon spécifique (salon actif ou système)*"
+
+    salon_quiz_id = bot_instance.salons_quiz_serveurs.get(guild.id)
+    salon_quiz = guild.get_channel(salon_quiz_id) if salon_quiz_id else None
+    etat_salon_quiz = salon_quiz.mention if salon_quiz else "*Aucun salon dédié (le quiz se lance dans le salon où `/quiz` est tapé)*"
+
+    nb_articles = len(bot_instance.get_boutique(guild.id))
+
+    return discord.Embed(
+        title="⚙️ Configuration complète de marcobot",
+        description=(
+            f"**Salon des messages :** {etat_salon}\n"
+            f"**Salon dédié aux quiz :** {etat_salon_quiz}\n"
+            f"**Articles boutique :** {nb_articles} • **Quêtes :** {len(bot_instance.quetes_list)} • **Quiz :** {len(bot_instance.quiz_list)}\n\n"
+            "Choisis les salons dans les menus déroulants ou utilise les boutons pour gérer les fonctionnalités admin."
+        ),
+        color=discord.Color.blurple()
+    )
+
+
 class SalonBotSelect(discord.ui.ChannelSelect):
     def __init__(self, bot_instance):
         super().__init__(
-            placeholder="📢 Choisis le salon où les messages du bot iront...",
+            placeholder="📢 Choisis le salon général des messages du bot...",
             min_values=1,
             max_values=1,
-            channel_types=[discord.ChannelType.text]
+            channel_types=[discord.ChannelType.text],
+            row=0
         )
         self.bot_instance = bot_instance
 
     async def callback(self, interaction: discord.Interaction):
         salon_choisi = self.values[0]
         self.bot_instance.salons_messages_serveurs[interaction.guild.id] = salon_choisi.id
-        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs)
+        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
 
-        embed = discord.Embed(
-            title="⚙️ Configuration complète de marcobot",
-            description=(
-                f"✅ **Salon enregistré avec succès !**\n\n"
-                f"Les messages automatiques du bot iront dans {salon_choisi.mention}.\n"
-                f"Utilise les boutons ci-dessous pour gérer rapidement la boutique, les quêtes, les quiz et l'or."
-            ),
-            color=discord.Color.green()
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=self.view)
+
+
+class SalonQuizSelect(discord.ui.ChannelSelect):
+    def __init__(self, bot_instance):
+        super().__init__(
+            placeholder="🧠 Choisis le salon spécifique dédié aux quiz...",
+            min_values=1,
+            max_values=1,
+            channel_types=[discord.ChannelType.text],
+            row=1
         )
+        self.bot_instance = bot_instance
+
+    async def callback(self, interaction: discord.Interaction):
+        salon_choisi = self.values[0]
+        self.bot_instance.salons_quiz_serveurs[interaction.guild.id] = salon_choisi.id
+        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
+
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
         await interaction.response.edit_message(embed=embed, view=self.view)
 
 
@@ -764,23 +818,25 @@ class ConfigurationView(discord.ui.View):
         super().__init__(timeout=180.0)
         self.bot_instance = bot_instance
         self.add_item(SalonBotSelect(bot_instance))
+        self.add_item(SalonQuizSelect(bot_instance))
 
-    @discord.ui.button(label="🔄 Réinitialiser Salon", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🔄 Reset Salon Général", style=discord.ButtonStyle.secondary, row=2)
     async def reset_salon(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.bot_instance.salons_messages_serveurs.pop(interaction.guild.id, None)
-        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs)
+        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
 
-        embed = discord.Embed(
-            title="⚙️ Configuration complète de marcobot",
-            description=(
-                "🔄 **Salon réinitialisé.**\n\n"
-                "Aucun salon spécifique n'est défini : le bot répondra dans le salon actif ou le salon système du serveur."
-            ),
-            color=discord.Color.orange()
-        )
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
         await interaction.response.edit_message(embed=embed, view=self)
 
-    @discord.ui.button(label="➕ Article Boutique", style=discord.ButtonStyle.green, row=1)
+    @discord.ui.button(label="🔄 Reset Salon Quiz", style=discord.ButtonStyle.secondary, row=2)
+    async def reset_salon_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.bot_instance.salons_quiz_serveurs.pop(interaction.guild.id, None)
+        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
+
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="➕ Article Boutique", style=discord.ButtonStyle.green, row=3)
     async def btn_ajouter_article(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.guild:
             return
@@ -790,19 +846,19 @@ class ConfigurationView(discord.ui.View):
             ephemeral=True
         )
 
-    @discord.ui.button(label="🌟 Ajouter Quête", style=discord.ButtonStyle.blurple, row=1)
+    @discord.ui.button(label="🌟 Ajouter Quête", style=discord.ButtonStyle.blurple, row=3)
     async def btn_ajouter_quete(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ConfigAjouterQueteModal(self.bot_instance))
 
-    @discord.ui.button(label="🧠 Ajouter Quiz", style=discord.ButtonStyle.blurple, row=2)
+    @discord.ui.button(label="🧠 Ajouter Quiz", style=discord.ButtonStyle.blurple, row=3)
     async def btn_ajouter_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ConfigAjouterQuizModal(self.bot_instance))
 
-    @discord.ui.button(label="🗑️ Supprimer Quiz", style=discord.ButtonStyle.red, row=2)
+    @discord.ui.button(label="🗑️ Supprimer Quiz", style=discord.ButtonStyle.red, row=4)
     async def btn_supprimer_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ConfigSupprimerQuizModal(self.bot_instance))
 
-    @discord.ui.button(label="💰 Ajuster Or", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="💰 Ajuster Or", style=discord.ButtonStyle.secondary, row=4)
     async def btn_ajuster_or(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ConfigGererOrModal(self.bot_instance))
 
@@ -1018,6 +1074,16 @@ def get_bot_message_channel(guild, fallback_channel=None):
     return None
 
 
+def get_quiz_channel(guild, fallback_channel):
+    """Récupère le salon dédié aux quiz configuré par les admins, sinon le salon courant."""
+    salon_quiz_id = bot.salons_quiz_serveurs.get(guild.id)
+    if salon_quiz_id:
+        channel = guild.get_channel(salon_quiz_id)
+        if channel:
+            return channel
+    return fallback_channel
+
+
 # ==========================================
 # 0. COMMANDE /configuration PAR SERVEUR
 # ==========================================
@@ -1030,21 +1096,7 @@ async def configuration(interaction: discord.Interaction):
         await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
         return
 
-    salon_actuel_id = bot.salons_messages_serveurs.get(interaction.guild.id)
-    salon_actuel = interaction.guild.get_channel(salon_actuel_id) if salon_actuel_id else None
-    etat_salon = salon_actuel.mention if salon_actuel else "*Aucun salon spécifique défini (salon actif ou système)*"
-    nb_articles = len(bot.get_boutique(interaction.guild.id))
-
-    embed = discord.Embed(
-        title="⚙️ Configuration complète de marcobot",
-        description=(
-            f"**Salon des messages :** {etat_salon}\n"
-            f"**Articles boutique :** {nb_articles} • **Quêtes :** {len(bot.quetes_list)} • **Quiz :** {len(bot.quiz_list)}\n\n"
-            "Choisis un salon dans le menu déroulant ou utilise les boutons pour gérer les fonctionnalités admin."
-        ),
-        color=discord.Color.blurple()
-    )
-
+    embed = generer_embed_configuration(bot, interaction.guild)
     view = ConfigurationView(bot)
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
@@ -1060,28 +1112,31 @@ async def on_message(message):
     user_id = message.author.id
     channel_id = message.channel.id
 
-    # 1. Détection de la bonne réponse au quiz en cours dans ce salon
+    # 1. Détection de la bonne réponse au quiz actif dans le salon ciblé
     if channel_id in bot.quiz_actifs:
-        quiz_en_cours = bot.quiz_actifs[channel_id]
-        if normaliser_texte(message.content) == normaliser_texte(quiz_en_cours["reponse"]):
-            quiz_gagne = bot.quiz_actifs.pop(channel_id)
-            recompense = quiz_gagne.get("recompense_or", 50)
-            reponse_officielle = quiz_gagne["reponse"]
+        salon_quiz_config_id = bot.salons_quiz_serveurs.get(message.guild.id)
+        # Si un salon spécifique est configuré par les admins, on vérifie que le message vient bien de ce salon
+        if salon_quiz_config_id is None or channel_id == salon_quiz_config_id:
+            quiz_en_cours = bot.quiz_actifs[channel_id]
+            if normaliser_texte(message.content) == normaliser_texte(quiz_en_cours["reponse"]):
+                quiz_gagne = bot.quiz_actifs.pop(channel_id)
+                recompense = quiz_gagne.get("recompense_or", 50)
+                reponse_officielle = quiz_gagne["reponse"]
 
-            bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
-            sauvegarder_donnees_globales(bot)
-            nouveau_solde = bot.user_money[user_id]
+                bot.user_money[user_id] = bot.user_money.get(user_id, 0) + recompense
+                sauvegarder_donnees_globales(bot)
+                nouveau_solde = bot.user_money[user_id]
 
-            embed_gagnant = discord.Embed(
-                title="🎉 Bonne réponse trouvée !",
-                description=(
-                    f"Bravo {message.author.mention} ! La réponse attendue était bien **{reponse_officielle}**.\n\n"
-                    f"💰 Tu remportes directement **{recompense} pièces d'or** !\n"
-                    f"*(Nouveau solde : **{nouveau_solde} pièces d'or**)*"
-                ),
-                color=discord.Color.green()
-            )
-            await message.channel.send(embed=embed_gagnant)
+                embed_gagnant = discord.Embed(
+                    title="🎉 Bonne réponse trouvée !",
+                    description=(
+                        f"Bravo {message.author.mention} ! La réponse attendue était bien **{reponse_officielle}**.\n\n"
+                        f"💰 Tu remportes directement **{recompense} pièces d'or** !\n"
+                        f"*(Nouveau solde : **{nouveau_solde} pièces d'or**)*"
+                    ),
+                    color=discord.Color.green()
+                )
+                await message.channel.send(embed=embed_gagnant)
 
     # 2. Progression des quêtes chat acceptées
     for quete in bot.quetes_list:
@@ -1315,7 +1370,7 @@ async def supprimer_quete(interaction: discord.Interaction, numero: int):
 
 
 # ==========================================
-# 2. GESTION DES QUIZ (DÉTECTION DANS LE CHAT + LISTE + SUPPRESSION)
+# 2. GESTION DES QUIZ (DÉTECTION DANS LE SALON CONFIGURÉ + LISTE + SUPPRESSION)
 # ==========================================
 
 @bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une question de quiz avec sa réponse attendue et sa récompense.")
@@ -1410,7 +1465,7 @@ async def supprimer_quiz(interaction: discord.Interaction, numero: int):
         )
 
 
-@bot.tree.command(name="quiz", description="Lancer un quiz dans le salon (le premier qui écrit la bonne réponse gagne l'or).")
+@bot.tree.command(name="quiz", description="Lancer un quiz dans le salon dédié (le premier qui écrit la bonne réponse gagne l'or).")
 @app_commands.describe(
     numero="Numéro précis d'un quiz (laisser vide pour un quiz aléatoire)",
     role_a_mentionner="Rôle optionnel à mentionner"
@@ -1439,8 +1494,10 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
     else:
         q_data = random.choice(bot.quiz_list)
 
+    salon_cible = get_quiz_channel(interaction.guild, interaction.channel)
     recompense = q_data.get("recompense_or", 50)
-    bot.quiz_actifs[interaction.channel.id] = {
+
+    bot.quiz_actifs[salon_cible.id] = {
         "question": q_data["question"],
         "reponse": q_data["reponse"],
         "recompense_or": recompense
@@ -1459,7 +1516,15 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
     content_text = f"{role_a_mentionner.mention} 🧠 **Nouveau Quiz Event lancé !**" if role_a_mentionner else None
     allowed = discord.AllowedMentions(roles=True, everyone=True)
 
-    await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
+    # Si un salon spécifique a été configuré par les admins et qu'on lance la commande depuis un autre salon
+    if salon_cible.id != interaction.channel.id:
+        await salon_cible.send(content=content_text, embed=embed, allowed_mentions=allowed)
+        await interaction.response.send_message(
+            f"✅ Le quiz a été lancé dans le salon configuré {salon_cible.mention} !",
+            ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
 
 
 # ==========================================
