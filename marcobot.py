@@ -46,7 +46,6 @@ def charger_config_serveurs():
             salons_quiz = {}
             for guild_id_str, val in data.items():
                 gid = int(guild_id_str)
-                # Compatibilité avec l'ancien format (int direct)
                 if isinstance(val, int):
                     salons_messages[gid] = val
                 elif isinstance(val, dict):
@@ -235,6 +234,9 @@ class MarcoBot(commands.Bot):
         self.boutiques_serveurs = charger_boutiques_serveurs()
         self.salons_messages_serveurs, self.salons_quiz_serveurs = charger_config_serveurs()
 
+        # Paniers par membre et serveur : {(guild_id, user_id): {nom_article: quantite}}
+        self.paniers = {}
+
         self.user_money = {
             int(uid): int(montant)
             for uid, montant in donnees.get("user_money", {}).items()
@@ -288,6 +290,13 @@ class MarcoBot(commands.Bot):
         if guild_id not in self.boutiques_serveurs:
             self.boutiques_serveurs[guild_id] = []
         return self.boutiques_serveurs[guild_id]
+
+    def get_panier(self, guild_id: int, user_id: int) -> dict:
+        """Retourne le panier {nom_article: quantite} d'un membre sur un serveur."""
+        cle = (guild_id, user_id)
+        if cle not in self.paniers:
+            self.paniers[cle] = {}
+        return self.paniers[cle]
 
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
@@ -864,10 +873,168 @@ class ConfigurationView(discord.ui.View):
 
 
 # ==========================================
-# VUES DE LA BOUTIQUE & ACHAT (SÉLECTIONNEUR FAÇON DRAFTBOT)
+# VUES DE LA BOUTIQUE & PANIER FAÇON AMAZON (2 EMBEDS + RETRAIT D'ARTICLE)
 # ==========================================
 
-class ArticleBoutiqueSelect(discord.ui.Select):
+def trouver_article_par_nom(boutique_serveur: list, nom_article: str):
+    for art in boutique_serveur:
+        if art["nom"] == nom_article:
+            return art
+    return None
+
+
+def construire_embeds_boutique_et_panier(bot_instance, guild: discord.Guild, user: discord.Member):
+    """Construit l'embed du catalogue (en haut) et l'embed du panier façon Amazon (en dessous)."""
+    boutique_serveur = bot_instance.get_boutique(guild.id)
+    panier = bot_instance.get_panier(guild.id, user.id)
+    solde_user = bot_instance.user_money.get(user.id, 0)
+
+    # 1. Embed Catalogue
+    embed_catalogue = discord.Embed(
+        title="🛒 Catalogue de la boutique",
+        description=(
+            f"💰 Ton solde : **{solde_user} pièces d'or**\n"
+            "Ajoute des articles à ton panier via le menu déroulant, puis valide ta commande ci-dessous !"
+        ),
+        color=discord.Color.purple()
+    )
+
+    if not boutique_serveur:
+        embed_catalogue.add_field(
+            name="Boutique vide",
+            value="Aucun article n'a encore été créé sur ce serveur.\n*(Les admins peuvent en ajouter avec `/ajouter_objet_boutique` ou `/configuration`)*",
+            inline=False
+        )
+    else:
+        for idx, article in enumerate(boutique_serveur[:25], start=1):
+            prix_final = calculer_prix_final(article, bot_instance.boutiques_serveurs)
+            type_rec = article.get("type_recompense", "objet")
+
+            if type_rec == "role_illimite" and article.get("role_id"):
+                role = guild.get_role(article["role_id"])
+                badge_recompense = f"\n♾️ **Récompense :** Rôle {role.mention} (Illimité)" if role else "\n♾️ **Récompense :** Rôle illimité"
+            elif type_rec == "role_limite" and article.get("role_id"):
+                role = guild.get_role(article["role_id"])
+                affichage = article.get("duree_affichage", f"{article.get('duree_totale_minutes')} min")
+                badge_recompense = f"\n⏳ **Récompense :** Rôle {role.mention} (**{affichage}**)" if role else f"\n⏳ **Récompense :** Rôle limité (**{affichage}**)"
+            elif type_rec == "or":
+                badge_recompense = f"\n💰 **Récompense :** +{article.get('bonus_or', 0)} pièces d'or"
+            else:
+                badge_recompense = "\n🎒 **Récompense :** Objet virtuel"
+
+            promo = article.get("promo_pourcent", 0)
+            if promo > 0:
+                temps_promo = formater_temps_restant(article.get("promo_expiration"))
+                info_temps = f" • Fin dans {temps_promo}" if article.get("promo_expiration") else ""
+                affichage_prix = f"🔥 **-{promo}%{info_temps}** | ~~{article['prix']}~~ ➔ **🪙 {prix_final} or**"
+            else:
+                affichage_prix = f"🪙 {prix_final} or"
+
+            embed_catalogue.add_field(
+                name=f"#{idx} - {article['nom']} ({affichage_prix})",
+                value=f"{article['description']}{badge_recompense}",
+                inline=False
+            )
+
+    # 2. Embed Panier façon Amazon
+    embed_panier = discord.Embed(
+        title=f"🛍️ Ton Panier — {user.display_name}",
+        color=discord.Color.gold()
+    )
+
+    total_panier = 0
+    total_articles = 0
+    lignes_panier = []
+
+    for nom_art in list(panier.keys()):
+        art = trouver_article_par_nom(boutique_serveur, nom_art)
+        if not art:
+            panier.pop(nom_art, None)
+
+    for nom_art, qte in panier.items():
+        art = trouver_article_par_nom(boutique_serveur, nom_art)
+        if art and qte > 0:
+            prix_unitaire = calculer_prix_final(art, bot_instance.boutiques_serveurs)
+            sous_total = prix_unitaire * qte
+            total_panier += sous_total
+            total_articles += qte
+            lignes_panier.append(f"• **x{qte}** **{nom_art}** — *{prix_unitaire} or/u* ➔ **🪙 {sous_total} or**")
+
+    if not lignes_panier:
+        embed_panier.description = "Ton panier est actuellement vide. Sélectionne un article dans le menu ci-dessus pour l'ajouter !"
+        embed_panier.add_field(name="💳 Total de la commande", value="**0 pièce d'or**", inline=True)
+        embed_panier.add_field(name="💰 Ton solde", value=f"**{solde_user} pièces d'or**", inline=True)
+    else:
+        reste_apres = solde_user - total_panier
+        statut_solde = "✅ Solde suffisant" if reste_apres >= 0 else f"❌ Il te manque **{abs(reste_apres)} or**"
+        embed_panier.description = "\n".join(lignes_panier)
+        embed_panier.add_field(name="📦 Articles", value=f"**{total_articles}**", inline=True)
+        embed_panier.add_field(name="💳 Total panier", value=f"**🪙 {total_panier} pièces d'or**", inline=True)
+        embed_panier.add_field(name="💰 Ton solde", value=f"**{solde_user} or** ({statut_solde})", inline=True)
+
+    return [embed_catalogue, embed_panier]
+
+
+class RetirerDuPanierSelect(discord.ui.Select):
+    def __init__(self, bot_instance, guild_id: int, user_id: int, parent_message: discord.Message, parent_view: discord.ui.View):
+        self.bot_instance = bot_instance
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.parent_message = parent_message
+        self.parent_view = parent_view
+
+        panier = self.bot_instance.get_panier(guild_id, user_id)
+        options = []
+        for idx, (nom_art, qte) in enumerate(list(panier.items())[:25]):
+            options.append(
+                discord.SelectOption(
+                    label=f"-1 • {nom_art} (actuellement x{qte})"[:100],
+                    description="Retire 1 exemplaire de cet article de ton panier",
+                    value=str(idx),
+                    emoji="➖"
+                )
+            )
+
+        super().__init__(
+            placeholder="Choisis l'article à retirer (-1 exemplaire)...",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        panier = self.bot_instance.get_panier(self.guild_id, self.user_id)
+        cles = list(panier.keys())
+        idx = int(self.values[0])
+
+        if not (0 <= idx < len(cles)):
+            await interaction.response.edit_message(content="❌ Cet article n'est plus dans ton panier.", view=None)
+            return
+
+        nom_art = cles[idx]
+        if panier[nom_art] > 1:
+            panier[nom_art] -= 1
+            msg_info = f"➖ 1 exemplaire de **{nom_art}** retiré (reste **x{panier[nom_art]}** dans le panier)."
+        else:
+            panier.pop(nom_art, None)
+            msg_info = f"🗑️ **{nom_art}** a été retiré de ton panier."
+
+        embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
+        try:
+            await self.parent_message.edit(embeds=embeds, view=self.parent_view)
+        except discord.HTTPException:
+            pass
+
+        await interaction.response.edit_message(content=msg_info, view=None)
+
+
+class RetirerDuPanierView(discord.ui.View):
+    def __init__(self, bot_instance, guild_id: int, user_id: int, parent_message: discord.Message, parent_view: discord.ui.View):
+        super().__init__(timeout=60.0)
+        self.add_item(RetirerDuPanierSelect(bot_instance, guild_id, user_id, parent_message, parent_view))
+
+
+class AjouterAuPanierSelect(discord.ui.Select):
     def __init__(self, bot_instance, guild_id: int):
         self.bot_instance = bot_instance
         self.guild_id = guild_id
@@ -889,7 +1056,7 @@ class ArticleBoutiqueSelect(discord.ui.Select):
             emoji = emoji_map.get(type_rec, "🛒")
 
             desc_courte = article["description"][:95] + "..." if len(article["description"]) > 95 else article["description"]
-            label_option = f"#{index + 1} • {article['nom']} — {prix_final} or{tag_promo}"
+            label_option = f"+ Ajouter #{index + 1} • {article['nom']} ({prix_final} or{tag_promo})"
 
             options.append(
                 discord.SelectOption(
@@ -901,10 +1068,11 @@ class ArticleBoutiqueSelect(discord.ui.Select):
             )
 
         super().__init__(
-            placeholder="Choisis un article à acheter",
+            placeholder="➕ Choisis un article à ajouter au panier...",
             min_values=1,
             max_values=1,
-            options=options
+            options=options,
+            row=0
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -916,69 +1084,145 @@ class ArticleBoutiqueSelect(discord.ui.Select):
             return
 
         article = boutique_serveur[index]
-        prix_a_payer = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
+        panier = self.bot_instance.get_panier(self.guild_id, interaction.user.id)
+        panier[article["nom"]] = panier.get(article["nom"], 0) + 1
+
+        embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
+        await interaction.response.edit_message(embeds=embeds, view=self.view)
+
+
+class BoutiqueEtPanierView(discord.ui.View):
+    def __init__(self, bot_instance, guild_id: int):
+        super().__init__(timeout=180.0)
+        self.bot_instance = bot_instance
+        self.guild_id = guild_id
+        boutique_serveur = bot_instance.get_boutique(guild_id)
+        if boutique_serveur:
+            self.add_item(AjouterAuPanierSelect(bot_instance, guild_id))
+
+    @discord.ui.button(label="✅ Valider mon panier", style=discord.ButtonStyle.green, row=1)
+    async def btn_valider_panier(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            return
+
+        panier = self.bot_instance.get_panier(self.guild_id, interaction.user.id)
+        if not panier:
+            await interaction.response.send_message("🛍️ Ton panier est vide ! Ajoute d'abord un article.", ephemeral=True)
+            return
+
+        boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
+        total_a_payer = 0
+        items_a_livrer = []
+
+        for nom_art, qte in panier.items():
+            art = trouver_article_par_nom(boutique_serveur, nom_art)
+            if art and qte > 0:
+                prix_unit = calculer_prix_final(art, self.bot_instance.boutiques_serveurs)
+                total_a_payer += prix_unit * qte
+                items_a_livrer.append((art, qte))
+
+        if not items_a_livrer:
+            panier.clear()
+            await interaction.response.send_message("❌ Les articles de ton panier ne sont plus disponibles.", ephemeral=True)
+            return
+
         user_id = interaction.user.id
         solde_actuel = self.bot_instance.user_money.get(user_id, 0)
 
-        if solde_actuel < prix_a_payer:
+        if solde_actuel < total_a_payer:
             await interaction.response.send_message(
-                f"❌ Solde insuffisant ! Tu as **{solde_actuel} pièces**, mais **{article['nom']}** coûte **{prix_a_payer} pièces**.",
+                f"❌ Solde insuffisant ! Ton panier coûte **🪙 {total_a_payer} pièces d'or**, mais tu as **🪙 {solde_actuel} pièces d'or**.",
                 ephemeral=True
             )
             return
 
-        self.bot_instance.user_money[user_id] = solde_actuel - prix_a_payer
-        type_rec = article.get("type_recompense", "objet")
-        details_rec = ""
+        self.bot_instance.user_money[user_id] = solde_actuel - total_a_payer
+        details_livraison = []
 
-        if type_rec in ["role_illimite", "role_limite"] and article.get("role_id") and interaction.guild:
-            role = interaction.guild.get_role(article["role_id"])
-            if role:
-                try:
-                    await interaction.user.add_roles(role, reason=f"Achat boutique : {article['nom']}")
-                    if type_rec == "role_limite" and article.get("duree_totale_minutes"):
-                        minutes = article["duree_totale_minutes"]
-                        affichage = article.get("duree_affichage", f"{minutes} min")
-                        expiration = datetime.now() + timedelta(minutes=minutes)
-                        self.bot_instance.roles_temporaires.append({
-                            "guild_id": interaction.guild.id,
-                            "user_id": user_id,
-                            "role_id": role.id,
-                            "expiration": expiration
-                        })
-                        details_rec = f"\n⏳ Le rôle **{role.name}** t'a été attribué pendant **{affichage}** !"
-                    else:
-                        details_rec = f"\n♾️ Le rôle **{role.name}** t'a été attribué de façon **illimitée** !"
-                except discord.Forbidden:
-                    details_rec = f"\n⚠️ Le bot n'a pas la permission de donner le rôle **{role.name}** (place le rôle du bot tout en haut)."
+        for art, qte in items_a_livrer:
+            type_rec = art.get("type_recompense", "objet")
 
-        elif type_rec == "or":
-            gain_bonus = article.get("bonus_or", 0)
-            self.bot_instance.user_money[user_id] += gain_bonus
-            details_rec = f"\n💰 Tu as reçu un coffre contenant **{gain_bonus} pièces d'or** !"
+            if type_rec in ["role_illimite", "role_limite"] and art.get("role_id"):
+                role = interaction.guild.get_role(art["role_id"])
+                if role:
+                    try:
+                        await interaction.user.add_roles(role, reason=f"Achat panier boutique : {art['nom']}")
+                        if type_rec == "role_limite" and art.get("duree_totale_minutes"):
+                            minutes = art["duree_totale_minutes"]
+                            affichage = art.get("duree_affichage", f"{minutes} min")
+                            expiration = datetime.now() + timedelta(minutes=minutes)
+                            self.bot_instance.roles_temporaires.append({
+                                "guild_id": interaction.guild.id,
+                                "user_id": user_id,
+                                "role_id": role.id,
+                                "expiration": expiration
+                            })
+                            details_livraison.append(f"⏳ Rôle **{role.name}** ({affichage})")
+                        else:
+                            details_livraison.append(f"♾️ Rôle **{role.name}** (illimité)")
+                    except discord.Forbidden:
+                        details_livraison.append(f"⚠️ Impossible de donner **{role.name}** (permissions)")
 
-        if user_id not in self.bot_instance.user_inventories:
-            self.bot_instance.user_inventories[user_id] = []
+            elif type_rec == "or":
+                gain_bonus = art.get("bonus_or", 0) * qte
+                self.bot_instance.user_money[user_id] += gain_bonus
+                details_livraison.append(f"💰 +{gain_bonus} or bonus ({art['nom']} x{qte})")
 
-        self.bot_instance.user_inventories[user_id].append({
-            "nom": article["nom"],
-            "rarete": "Boutique",
-            "description": article["description"],
-            "image": "https://images.unsplash.com/photo-1513151233558-d860c5398176?w=500"
-        })
+            if user_id not in self.bot_instance.user_inventories:
+                self.bot_instance.user_inventories[user_id] = []
 
+            for _ in range(qte):
+                self.bot_instance.user_inventories[user_id].append({
+                    "nom": art["nom"],
+                    "rarete": "Boutique",
+                    "description": art["description"],
+                    "image": "https://images.unsplash.com/photo-1513151233558-d860c5398176?w=500"
+                })
+                if type_rec == "objet":
+                    details_livraison.append(f"🎒 {art['nom']}")
+
+        panier.clear()
         sauvegarder_donnees_globales(self.bot_instance)
 
-        await interaction.response.send_message(
-            f"🎉 Achat validé : **{article['nom']}** pour **{prix_a_payer} pièces d'or** !{details_rec}",
+        embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
+        resume_txt = "\n".join(f"• {d}" for d in details_livraison) if details_livraison else "• Articles ajoutés à l'inventaire"
+
+        await interaction.response.edit_message(embeds=embeds, view=self)
+        await interaction.followup.send(
+            f"🎉 **Commande validée !** Tu as payé **🪙 {total_a_payer} pièces d'or**.\n{resume_txt}",
             ephemeral=True
         )
 
+    @discord.ui.button(label="➖ Retirer un article", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_retirer_article(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            return
+        panier = self.bot_instance.get_panier(self.guild_id, interaction.user.id)
+        if not panier:
+            await interaction.response.send_message("🛍️ Ton panier est déjà vide.", ephemeral=True)
+            return
 
-class AchatBoutiqueView(discord.ui.View):
-    def __init__(self, bot_instance, guild_id: int):
-        super().__init__(timeout=120.0)
-        self.add_item(ArticleBoutiqueSelect(bot_instance, guild_id))
+        view_retrait = RetirerDuPanierView(
+            self.bot_instance,
+            self.guild_id,
+            interaction.user.id,
+            interaction.message,
+            self
+        )
+        await interaction.response.send_message(
+            "➖ Sélectionne l'article dont tu veux retirer **1 exemplaire** :",
+            view=view_retrait,
+            ephemeral=True
+        )
+
+    @discord.ui.button(label="🗑️ Vider le panier", style=discord.ButtonStyle.red, row=1)
+    async def btn_vider_panier(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            return
+        panier = self.bot_instance.get_panier(self.guild_id, interaction.user.id)
+        panier.clear()
+        embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
+        await interaction.response.edit_message(embeds=embeds, view=self)
 
 
 class PanneauBoutiqueView(discord.ui.View):
@@ -992,60 +1236,9 @@ class PanneauBoutiqueView(discord.ui.View):
             await interaction.response.send_message("❌ La boutique s'utilise uniquement sur un serveur.", ephemeral=True)
             return
 
-        boutique_serveur = self.bot_instance.get_boutique(interaction.guild.id)
-        solde_user = self.bot_instance.user_money.get(interaction.user.id, 0)
-
-        embed = discord.Embed(
-            title="Catalogue de la boutique",
-            description=f"💰 Ton solde actuel : **{solde_user} pièces d'or**\nSélectionne un article dans le menu déroulant ci-dessous pour l'acheter !",
-            color=discord.Color.purple()
-        )
-
-        if not boutique_serveur:
-            embed.add_field(
-                name="Boutique vide",
-                value="Aucun article n'a encore été créé sur ce serveur.\n*(Les administrateurs peuvent en créer avec `/ajouter_objet_boutique` ou `/configuration`)*",
-                inline=False
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            return
-
-        for idx, article in enumerate(boutique_serveur[:25], start=1):
-            prix_final = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
-            type_rec = article.get("type_recompense", "objet")
-            badge_recompense = ""
-
-            if type_rec == "role_illimite" and article.get("role_id"):
-                role = interaction.guild.get_role(article["role_id"])
-                if role:
-                    badge_recompense = f"\n♾️ **Récompense :** Rôle {role.mention} (Illimité)"
-            elif type_rec == "role_limite" and article.get("role_id"):
-                role = interaction.guild.get_role(article["role_id"])
-                if role:
-                    affichage = article.get("duree_affichage", f"{article.get('duree_totale_minutes')} min")
-                    badge_recompense = f"\n⏳ **Récompense :** Rôle {role.mention} (Durée : **{affichage}**)"
-            elif type_rec == "or":
-                badge_recompense = f"\n💰 **Récompense :** +{article.get('bonus_or', 0)} pièces d'or"
-            else:
-                badge_recompense = "\n🎒 **Récompense :** Objet virtuel dans l'inventaire"
-
-            promo = article.get("promo_pourcent", 0)
-            if promo > 0:
-                temps_promo = formater_temps_restant(article.get("promo_expiration"))
-                info_temps = f" • Fin dans {temps_promo}" if article.get("promo_expiration") else ""
-                reduction_valeur = article["prix"] - prix_final
-                affichage_prix = f"🔥 **PROMO -{promo}% (-{reduction_valeur} or){info_temps}** | ~~{article['prix']}~~ ➔ **🪙 {prix_final} or**"
-            else:
-                affichage_prix = f"🪙 {article['prix']} or"
-
-            embed.add_field(
-                name=f"#{idx} - {article['nom']} ({affichage_prix})",
-                value=f"{article['description']}{badge_recompense}",
-                inline=False
-            )
-
-        view = AchatBoutiqueView(self.bot_instance, interaction.guild.id)
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
+        view = BoutiqueEtPanierView(self.bot_instance, interaction.guild.id)
+        await interaction.response.send_message(embeds=embeds, view=view, ephemeral=True)
 
 
 # CRÉATION DE L'OBJET BOT EN PREMIER
@@ -1115,7 +1308,6 @@ async def on_message(message):
     # 1. Détection de la bonne réponse au quiz actif dans le salon ciblé
     if channel_id in bot.quiz_actifs:
         salon_quiz_config_id = bot.salons_quiz_serveurs.get(message.guild.id)
-        # Si un salon spécifique est configuré par les admins, on vérifie que le message vient bien de ce salon
         if salon_quiz_config_id is None or channel_id == salon_quiz_config_id:
             quiz_en_cours = bot.quiz_actifs[channel_id]
             if normaliser_texte(message.content) == normaliser_texte(quiz_en_cours["reponse"]):
@@ -1516,7 +1708,6 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
     content_text = f"{role_a_mentionner.mention} 🧠 **Nouveau Quiz Event lancé !**" if role_a_mentionner else None
     allowed = discord.AllowedMentions(roles=True, everyone=True)
 
-    # Si un salon spécifique a été configuré par les admins et qu'on lance la commande depuis un autre salon
     if salon_cible.id != interaction.channel.id:
         await salon_cible.send(content=content_text, embed=embed, allowed_mentions=allowed)
         await interaction.response.send_message(
@@ -1729,7 +1920,7 @@ async def panneau_boutique(interaction: discord.Interaction):
     boutique_serveur = bot.get_boutique(interaction.guild.id)
     embed = discord.Embed(
         title="Bienvenue dans la boutique officielle",
-        description="Dépense tes pièces d'or pour obtenir des rôles exclusifs (temporaires ou permanents), des coffres d'or et des objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
+        description="Ajoute des articles dans ton panier puis valide ta commande pour obtenir des rôles, coffres d'or et objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
         color=discord.Color.gold()
     )
     await interaction.channel.send(embed=embed, view=PanneauBoutiqueView(bot))
