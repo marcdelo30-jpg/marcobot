@@ -39,6 +39,13 @@ def normaliser_texte(texte: str) -> str:
     return " ".join(texte_sans_accents.split())
 
 
+def est_admin_interaction(interaction: discord.Interaction) -> bool:
+    """Vérifie si l'auteur de l'interaction possède la permission Administrateur."""
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return False
+    return interaction.user.guild_permissions.administrator
+
+
 # ==========================================
 # SAUVEGARDE & CHARGEMENT JSON GLOBAL
 # ==========================================
@@ -1703,7 +1710,7 @@ async def generer_reponse_ia(message: discord.Message):
     system_prompt = (
         "Tu es marcobot, l'assistant intelligent et sympa d'un serveur Discord. "
         "Réponds en français de façon claire, directe, utile et amicale (pas trop long pour Discord, max 1500 caractères). "
-        "Tu sais que les commandes du serveur sont /quetes_journalieres, /quiz, /solde et /configuration (pour les admins)."
+        "Tu sais que les commandes du serveur sont /quetes_journalieres, /quiz, /ajouter_quiz, /solde et /configuration (pour les admins)."
     )
 
     modeles_candidats = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
@@ -1855,7 +1862,7 @@ async def on_voice_state_update(member, before, after):
 
 
 # ==========================================
-# LES 4 UNIQUES COMMANDES SLASH DU BOT
+# COMMANDES SLASH DU BOT
 # ==========================================
 
 # 1. /configuration (TOUT-EN-UN ADMIN)
@@ -1863,15 +1870,26 @@ async def on_voice_state_update(member, before, after):
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def configuration(interaction: discord.Interaction):
-    if not interaction.guild:
-        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+    if not est_admin_interaction(interaction):
+        await interaction.response.send_message("❌ Accès refusé : cette commande est réservée aux administrateurs.", ephemeral=True)
         return
     embed = generer_embed_configuration(bot, interaction.guild, onglet="salons")
     view = ConfigurationView(bot, onglet="salons")
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
-# 2. /quetes_journalieres
+# 2. /ajouter_quiz (ADMIN)
+@bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une nouvelle question de quiz avec sa récompense en or.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def ajouter_quiz(interaction: discord.Interaction):
+    if not est_admin_interaction(interaction):
+        await interaction.response.send_message("❌ Accès refusé : seuls les administrateurs peuvent ajouter des quiz.", ephemeral=True)
+        return
+    await interaction.response.send_modal(ConfigAjouterQuizModal(bot))
+
+
+# 3. /quetes_journalieres
 class QueteSelect(discord.ui.Select):
     def __init__(self, bot_instance):
         self.bot_instance = bot_instance
@@ -1936,15 +1954,17 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
         await interaction.response.send_message(content=content_text, embed=embed, view=DynamicQueteView(bot), allowed_mentions=allowed)
 
 
-# 3. /quiz
-@bot.tree.command(name="quiz", description="Lancer un quiz dans le salon dédié (le premier qui écrit la bonne réponse gagne l'or).")
+# 4. /quiz (ADMIN)
+@bot.tree.command(name="quiz", description="[Admin] Lancer un quiz dans le salon dédié (le premier qui écrit la bonne réponse gagne l'or).")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
 @app_commands.describe(numero="Numéro précis d'un quiz (laisser vide pour un quiz aléatoire)", role_a_mentionner="Rôle optionnel à mentionner")
 async def quiz(interaction: discord.Interaction, numero: int = None, role_a_mentionner: discord.Role = None):
-    if not interaction.guild:
-        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+    if not est_admin_interaction(interaction):
+        await interaction.response.send_message("❌ Accès refusé : seuls les administrateurs peuvent lancer un quiz.", ephemeral=True)
         return
     if not bot.quiz_list:
-        await interaction.response.send_message("❌ Aucun quiz disponible. Ajoute-en via `/configuration` !", ephemeral=True)
+        await interaction.response.send_message("❌ Aucun quiz disponible. Ajoute-en via `/ajouter_quiz` ou `/configuration` !", ephemeral=True)
         return
 
     if numero is not None:
@@ -1985,7 +2005,7 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
         await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
 
 
-# 4. /solde
+# 5. /solde
 @bot.tree.command(name="solde", description="Voir ton solde, travailler, jouer, tirer une carte ou voir ton inventaire.")
 async def solde(interaction: discord.Interaction, membre: discord.Member = None):
     cible = membre or interaction.user
@@ -2001,7 +2021,11 @@ async def solde(interaction: discord.Interaction, membre: discord.Member = None)
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.MissingPermissions):
-        await interaction.response.send_message("❌ Accès refusé : cette commande est réservée aux administrateurs.", ephemeral=True)
+        msg = "❌ Accès refusé : cette commande est réservée aux administrateurs."
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
 
 
 if DISCORD_TOKEN:
