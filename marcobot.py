@@ -24,6 +24,9 @@ intents.voice_states = True
 FICHIER_CONFIG = "config_serveurs.json"
 FICHIER_BOUTIQUES = "boutiques_serveurs.json"
 FICHIER_DONNEES = "donnees_marcobot.json"
+DOSSIER_CARTES = "images_cartes"
+
+os.makedirs(DOSSIER_CARTES, exist_ok=True)
 
 DELAI_REMBOURSEMENT_HEURES = 24
 
@@ -669,7 +672,7 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
 
         if self.type_recompense == "role_limite":
             self.duree_input = discord.ui.TextInput(
-                label="Durée du rôle (ex: 30m, 2h, 7j)",
+                label="Durée du rôle (30m, 2h, 7j)",
                 placeholder="Ex: 24h ou 7j ou 30m",
                 max_length=15
             )
@@ -683,7 +686,7 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
             self.add_item(self.bonus_or_input)
 
         self.expiration_article_input = discord.ui.TextInput(
-            label="Expire dans (ex: 30m, 2h, 7j • vide = jamais)",
+            label="Expire dans (30m, 2h, 7j • vide = jamais)",
             placeholder="Laisse vide pour un article permanent",
             required=False,
             max_length=15
@@ -824,7 +827,7 @@ class ConfigTypeArticleView(discord.ui.View):
 class ConfigPromoBoutiqueModal(discord.ui.Modal, title="🔥 Appliquer une promotion boutique"):
     numero = discord.ui.TextInput(label="Numéro de l'article (1, 2, 3...)", placeholder="Ex: 1", max_length=5)
     reduction = discord.ui.TextInput(label="Réduction en % (0 pour annuler)", placeholder="Ex: 50", max_length=3)
-    duree = discord.ui.TextInput(label="Durée (ex: 30m, 2h, 7j - vide = illimitée)", required=False, max_length=15)
+    duree = discord.ui.TextInput(label="Durée (30m, 2h, 7j • vide = illimitée)", required=False, max_length=15)
 
     def __init__(self, bot_instance, guild_id: int):
         super().__init__()
@@ -903,10 +906,10 @@ class ConfigSupprimerArticleModal(discord.ui.Modal, title="🗑️ Supprimer un 
 class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête"):
     titre = discord.ui.TextInput(label="Titre de la quête", placeholder="Ex: 💬 Bavard du jour", max_length=80)
     description = discord.ui.TextInput(label="Objectif / Description", max_length=200)
-    recompense_or = discord.ui.TextInput(label="Récompense en pièces d'or", placeholder="Ex: 75", max_length=10)
-    type_quete = discord.ui.TextInput(label="Type ('chat' ou 'vocal') + msg si chat", placeholder="Ex: chat 5 ou vocal", default="chat 5", max_length=20)
+    recompense_or = discord.ui.TextInput(label="Récompense en or", placeholder="Ex: 75", max_length=10)
+    type_quete = discord.ui.TextInput(label="Type (chat 5 ou vocal)", placeholder="Ex: chat 5 ou vocal", default="chat 5", max_length=20)
     expiration_input = discord.ui.TextInput(
-        label="Expire dans (ex: 30m, 2h, 24h, 7j • vide = jamais)",
+        label="Expire dans (30m, 2h, 7j • vide = jamais)",
         placeholder="Laisse vide pour une quête permanente",
         required=False,
         max_length=15
@@ -998,7 +1001,7 @@ class ConfigSupprimerQueteModal(discord.ui.Modal, title="🗑️ Supprimer une q
 class ConfigAjouterQuizModal(discord.ui.Modal, title="🧠 Ajouter une question de quiz"):
     question = discord.ui.TextInput(label="Question du quiz", placeholder="Ex: Quelle est la capitale du Togo ?", max_length=250)
     bonne_reponse = discord.ui.TextInput(label="Bonne réponse attendue dans le chat", placeholder="Ex: Lomé", max_length=100)
-    recompense_or = discord.ui.TextInput(label="Récompense en pièces d'or", placeholder="Ex: 100", default="50", max_length=10)
+    recompense_or = discord.ui.TextInput(label="Récompense en or", placeholder="Ex: 100", default="50", max_length=10)
 
     def __init__(self, bot_instance):
         super().__init__()
@@ -1064,21 +1067,64 @@ class ConfigAjouterCarteModal(discord.ui.Modal, title="🃏 Ajouter une carte à
     nom = discord.ui.TextInput(label="Nom de la carte", placeholder="Ex: Tortank", max_length=80)
     rarete = discord.ui.TextInput(label="Rareté", placeholder="Ex: Commun, Rare, Épique, Légendaire", max_length=30)
     description = discord.ui.TextInput(label="Description", style=discord.TextStyle.paragraph, max_length=200)
-    lien_image = discord.ui.TextInput(label="URL de l'image (https://...)", placeholder="https://...", max_length=300)
 
     def __init__(self, bot_instance):
         super().__init__()
         self.bot_instance = bot_instance
 
     async def on_submit(self, interaction: discord.Interaction):
+        nom_clean = self.nom.value.strip()
+        rarete_clean = self.rarete.value.strip().capitalize()
+        desc_clean = self.description.value.strip()
+
+        await interaction.response.send_message(
+            f"🖼️ Envoie maintenant l'image de la carte **{nom_clean}** depuis ta galerie dans ce salon (dans les **60 secondes**) !",
+            ephemeral=True
+        )
+
+        def check_image(msg: discord.Message):
+            if msg.author.id != interaction.user.id or msg.channel.id != interaction.channel.id:
+                return False
+            for att in msg.attachments:
+                if att.content_type and att.content_type.startswith("image/"):
+                    return True
+            return False
+
+        try:
+            msg_image = await self.bot_instance.wait_for("message", timeout=60.0, check=check_image)
+        except TimeoutError:
+            await interaction.followup.send("⏳ Temps écoulé : aucune image reçue. Carte non ajoutée.", ephemeral=True)
+            return
+
+        attachment = next(
+            att for att in msg_image.attachments
+            if att.content_type and att.content_type.startswith("image/")
+        )
+        extension = os.path.splitext(attachment.filename or "carte.png")[1].lower()
+        if extension not in [".png", ".jpg", ".jpeg", ".webp", ".gif"]:
+            extension = ".png"
+
+        nom_fichier = f"{uuid.uuid4().hex[:10]}{extension}"
+        chemin_local = os.path.join(DOSSIER_CARTES, nom_fichier)
+        await attachment.save(chemin_local)
+
         self.bot_instance.cartes_list.append({
-            "nom": self.nom.value.strip(),
-            "rarete": self.rarete.value.strip().capitalize(),
-            "description": self.description.value.strip(),
-            "image": self.lien_image.value.strip()
+            "nom": nom_clean,
+            "rarete": rarete_clean,
+            "description": desc_clean,
+            "image_fichier": chemin_local
         })
         sauvegarder_donnees_globales(self.bot_instance)
-        await interaction.response.send_message(f"🃏 Carte **{self.nom.value.strip()}** ajoutée avec succès !", ephemeral=True)
+
+        try:
+            await msg_image.delete()
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+        await interaction.followup.send(
+            f"🃏 Carte **{nom_clean}** ({rarete_clean}) ajoutée avec son image !",
+            ephemeral=True
+        )
 
 
 class ConfigGererOrModal(discord.ui.Modal):
@@ -1218,7 +1264,7 @@ def generer_embed_configuration(bot_instance, guild: discord.Guild, onglet: str 
             title="⚙️ Configuration • 💰 Économie & Cartes",
             description=(
                 f"**Cartes enregistrées :** {len(bot_instance.cartes_list)}\n"
-                "Gère l'or des membres (donner, retirer, fixer) ou ajoute de nouvelles cartes à collectionner."
+                "Gère l'or des membres (donner, retirer, fixer) ou ajoute de nouvelles cartes avec une image depuis ta galerie."
             ),
             color=discord.Color.green()
         )
@@ -1989,9 +2035,21 @@ class SoldeActionsView(discord.ui.View):
         self.bot_instance.user_inventories.setdefault(uid, []).append(carte)
         sauvegarder_donnees_globales(self.bot_instance)
 
-        embed = discord.Embed(title=f"🎴 Tirage de {interaction.user.name} : {carte['nom']}", description=f"**Rareté :** {carte['rarete']}\n{carte['description']}", color=discord.Color.gold())
-        embed.set_image(url=carte["image"])
-        await interaction.response.send_message(embed=embed)
+        embed = discord.Embed(
+            title=f"🎴 Tirage de {interaction.user.name} : {carte['nom']}",
+            description=f"**Rareté :** {carte['rarete']}\n{carte['description']}",
+            color=discord.Color.gold()
+        )
+        chemin_img = carte.get("image_fichier")
+        if chemin_img and os.path.exists(chemin_img):
+            fichier = discord.File(chemin_img, filename=os.path.basename(chemin_img))
+            embed.set_image(url=f"attachment://{os.path.basename(chemin_img)}")
+            await interaction.response.send_message(file=fichier, embed=embed)
+        elif carte.get("image"):
+            embed.set_image(url=carte["image"])
+            await interaction.response.send_message(embed=embed)
+        else:
+            await interaction.response.send_message(embed=embed)
 
     @discord.ui.button(label="🎒 Inventaire", style=discord.ButtonStyle.secondary, row=1)
     async def btn_inventaire(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2088,7 +2146,7 @@ async def generer_reponse_ia(message: discord.Message):
     system_prompt = (
         "Tu es marcobot, l'assistant intelligent et sympa d'un serveur Discord. "
         "Réponds en français de façon claire, directe, utile et amicale (pas trop long pour Discord, max 1500 caractères). "
-        "Tu sais que les commandes du serveur sont /quetes_journalieres, /quiz, /ajouter_quiz, /solde et /configuration (pour les admins)."
+        "Tu sais que les commandes du serveur sont /quetes_journalieres, /quiz, /solde et /configuration (pour les admins)."
     )
 
     modeles_candidats = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
@@ -2258,18 +2316,7 @@ async def configuration(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
-# 2. /ajouter_quiz (ADMIN)
-@bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une nouvelle question de quiz avec sa récompense en or.")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def ajouter_quiz(interaction: discord.Interaction):
-    if not est_admin_interaction(interaction):
-        await interaction.response.send_message("❌ Accès refusé : seuls les administrateurs peuvent ajouter des quiz.", ephemeral=True)
-        return
-    await interaction.response.send_modal(ConfigAjouterQuizModal(bot))
-
-
-# 3. /quetes_journalieres
+# 2. /quetes_journalieres
 class QueteSelect(discord.ui.Select):
     def __init__(self, bot_instance):
         self.bot_instance = bot_instance
@@ -2339,7 +2386,7 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
         await interaction.response.send_message(content=content_text, embed=embed, view=DynamicQueteView(bot), allowed_mentions=allowed)
 
 
-# 4. /quiz (ADMIN)
+# 3. /quiz (ADMIN)
 @bot.tree.command(name="quiz", description="[Admin] Lancer un quiz dans le salon dédié (le premier qui écrit la bonne réponse gagne l'or).")
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
@@ -2349,7 +2396,7 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
         await interaction.response.send_message("❌ Accès refusé : seuls les administrateurs peuvent lancer un quiz.", ephemeral=True)
         return
     if not bot.quiz_list:
-        await interaction.response.send_message("❌ Aucun quiz disponible. Ajoute-en via `/ajouter_quiz` ou `/configuration` !", ephemeral=True)
+        await interaction.response.send_message("❌ Aucun quiz disponible. Ajoute-en via `/configuration` !", ephemeral=True)
         return
 
     if numero is not None:
@@ -2390,7 +2437,7 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
         await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
 
 
-# 5. /solde
+# 4. /solde
 @bot.tree.command(name="solde", description="Solde, travail, casino, cartes et achats.")
 async def solde(interaction: discord.Interaction, membre: discord.Member = None):
     cible = membre or interaction.user
