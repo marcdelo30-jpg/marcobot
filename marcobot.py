@@ -926,7 +926,7 @@ def generer_embed_configuration(bot_instance, guild: discord.Guild, onglet: str 
     etat_salon_ia = salon_ia.mention if salon_ia else "*Tous les salons (quand @mentionné)*"
 
     ia_on = bot_instance.ia_active_serveurs.get(guild.id, True)
-    statut_cle_ia = "✅ Clé Groq connectée" if bot_instance.groq_client else "⚠️ `GROQ_API_KEY` manquante dans `.env`"
+    statut_cle_ia = "✅ Clé Groq connectée" if bot_instance.groq_client else "⚠️ `GROQ_API_KEY` manquante dans l'environnement"
     statut_ia = f"{'🟢 Activée' if ia_on else '🔴 Désactivée'} ({statut_cle_ia})"
 
     boutique_srv = bot_instance.get_boutique(guild.id)
@@ -1706,21 +1706,29 @@ async def generer_reponse_ia(message: discord.Message):
         "Tu sais que les commandes du serveur sont /quetes_journalieres, /quiz, /solde et /configuration (pour les admins)."
     )
 
-    try:
-        async with message.channel.typing():
-            completion = await bot.groq_client.chat.completions.create(
-                model="llama-3.1-8b-instant",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": contenu_propre}
-                ],
-                max_tokens=600,
-                temperature=0.7
-            )
-            reponse = completion.choices[0].message.content.strip()
-            await message.reply(reponse[:1950])
-    except Exception as e:
-        await message.reply(f"❌ Erreur IA : `{e}`")
+    modeles_candidats = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    dernier_erreur = None
+
+    async with message.channel.typing():
+        for modele_id in modeles_candidats:
+            try:
+                completion = await bot.groq_client.chat.completions.create(
+                    model=modele_id,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": contenu_propre}
+                    ],
+                    max_tokens=600,
+                    temperature=0.7
+                )
+                reponse = (completion.choices[0].message.content or "").strip()
+                if reponse:
+                    await message.reply(reponse[:1950])
+                    return
+            except Exception as e:
+                dernier_erreur = e
+
+    await message.reply(f"❌ Erreur IA : `{dernier_erreur}`")
 
 
 # ==========================================
