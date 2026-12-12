@@ -29,7 +29,7 @@ DELAI_REMBOURSEMENT_HEURES = 24
 
 
 # ==========================================
-# NORMALISATION DE TEXTE POUR LE QUIZ CHAT
+# NORMALISATION DE TEXTE & UTILITAIRES TEMPS
 # ==========================================
 
 def normaliser_texte(texte: str) -> str:
@@ -46,6 +46,61 @@ def est_admin_interaction(interaction: discord.Interaction) -> bool:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
     return interaction.user.guild_permissions.administrator
+
+
+def analyser_duree_delta(texte_duree: str, defaut_unite: str = "h"):
+    """
+    Convertit une durée texte (ex: '30m', '2h', '7j', '1d') en timedelta.
+    Retourne (timedelta, libelle_affichage). Lève ValueError si invalide.
+    """
+    brute = (texte_duree or "").strip().lower()
+    if not brute:
+        raise ValueError("Durée vide")
+
+    if brute.endswith("m"):
+        val = int(brute[:-1].strip())
+        if val <= 0:
+            raise ValueError
+        return timedelta(minutes=val), f"{val} min"
+    elif brute.endswith("h"):
+        val = int(brute[:-1].strip())
+        if val <= 0:
+            raise ValueError
+        return timedelta(hours=val), f"{val}h"
+    elif brute.endswith("j") or brute.endswith("d"):
+        val = int(brute[:-1].strip())
+        if val <= 0:
+            raise ValueError
+        return timedelta(days=val), f"{val}j"
+    else:
+        val = int(brute)
+        if val <= 0:
+            raise ValueError
+        if defaut_unite == "m":
+            return timedelta(minutes=val), f"{val} min"
+        return timedelta(hours=val), f"{val}h"
+
+
+def formater_temps_restant(expiration):
+    if not expiration:
+        return "Illimitée"
+    if isinstance(expiration, str):
+        try:
+            expiration = datetime.fromisoformat(expiration)
+        except ValueError:
+            return "Illimitée"
+    restant = expiration - datetime.now()
+    total_sec = int(restant.total_seconds())
+    if total_sec <= 0:
+        return "Expirée"
+    jours, reste = divmod(total_sec, 86400)
+    heures, reste = divmod(reste, 3600)
+    minutes = reste // 60
+    if jours > 0:
+        return f"{jours}j {heures}h"
+    if heures > 0:
+        return f"{heures}h {minutes}m"
+    return f"{max(1, minutes)}m"
 
 
 # ==========================================
@@ -112,8 +167,10 @@ def charger_boutiques_serveurs():
                 liste_propre = []
                 for art in articles:
                     copie = dict(art)
-                    if copie.get("promo_expiration"):
+                    if copie.get("promo_expiration") and isinstance(copie["promo_expiration"], str):
                         copie["promo_expiration"] = datetime.fromisoformat(copie["promo_expiration"])
+                    if copie.get("expiration") and isinstance(copie["expiration"], str):
+                        copie["expiration"] = datetime.fromisoformat(copie["expiration"])
                     liste_propre.append(copie)
                 boutiques[int(guild_id_str)] = liste_propre
             return boutiques
@@ -130,6 +187,8 @@ def sauvegarder_boutiques_serveurs(boutiques_dict):
             copie = dict(art)
             if isinstance(copie.get("promo_expiration"), datetime):
                 copie["promo_expiration"] = copie["promo_expiration"].isoformat()
+            if isinstance(copie.get("expiration"), datetime):
+                copie["expiration"] = copie["expiration"].isoformat()
             liste_serialisee.append(copie)
         data_a_sauver[str(guild_id)] = liste_serialisee
     with open(FICHIER_BOUTIQUES, "w", encoding="utf-8") as f:
@@ -155,6 +214,8 @@ def sauvegarder_donnees_globales(bot_instance):
         role_val = copie.get("role_mention")
         if isinstance(role_val, discord.Role):
             copie["role_mention"] = role_val.id
+        if isinstance(copie.get("expiration"), datetime):
+            copie["expiration"] = copie["expiration"].isoformat()
         quetes_serialisees.append(copie)
 
     roles_temp_serialises = []
@@ -211,7 +272,8 @@ class MarcoBot(commands.Bot):
                 "objectif_messages": 5,
                 "cooldown_heures": 24,
                 "role_mention": None,
-                "type": "chat"
+                "type": "chat",
+                "expiration": None
             },
             {
                 "id": "quete_vocal_base",
@@ -220,7 +282,8 @@ class MarcoBot(commands.Bot):
                 "recompense_or": 100,
                 "cooldown_heures": 24,
                 "role_mention": None,
-                "type": "vocal"
+                "type": "vocal",
+                "expiration": None
             }
         ]
 
@@ -265,7 +328,17 @@ class MarcoBot(commands.Bot):
             }
         ]
 
-        self.quetes_list = donnees.get("quetes_list", quetes_par_defaut)
+        quetes_chargees = donnees.get("quetes_list", quetes_par_defaut)
+        self.quetes_list = []
+        for q in quetes_chargees:
+            copie = dict(q)
+            if isinstance(copie.get("expiration"), str):
+                try:
+                    copie["expiration"] = datetime.fromisoformat(copie["expiration"])
+                except ValueError:
+                    copie["expiration"] = None
+            self.quetes_list.append(copie)
+
         self.quiz_list = donnees.get("quiz_list", quiz_par_defaut)
         for q in self.quiz_list:
             q.setdefault("recompense_or", 50)
@@ -282,7 +355,6 @@ class MarcoBot(commands.Bot):
         groq_key = GROQ_API_KEY or os.getenv("GROQ_API_KEY")
         self.groq_client = AsyncGroq(api_key=groq_key) if (AsyncGroq and groq_key) else None
 
-        # Paniers par membre et serveur : {(guild_id, user_id): {nom_article: quantite}}
         self.paniers = {}
 
         self.user_money = {
@@ -345,9 +417,14 @@ class MarcoBot(commands.Bot):
         self.quiz_actifs = {}
 
     def get_boutique(self, guild_id: int) -> list:
+        nettoyer_expirations_boutique(self, guild_id)
         if guild_id not in self.boutiques_serveurs:
             self.boutiques_serveurs[guild_id] = []
         return self.boutiques_serveurs[guild_id]
+
+    def get_quetes_actives(self) -> list:
+        nettoyer_expirations_quetes(self)
+        return self.quetes_list
 
     def get_panier(self, guild_id: int, user_id: int) -> dict:
         cle = (guild_id, user_id)
@@ -365,15 +442,19 @@ class MarcoBot(commands.Bot):
 
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
+        nettoyer_expirations_quetes(self)
+        for gid in list(self.boutiques_serveurs.keys()):
+            nettoyer_expirations_boutique(self, gid)
         self.verifier_expirations.start()
         await self.tree.sync()
         print("Commandes synchronisées globalement !")
 
     @tasks.loop(minutes=1)
     async def verifier_expirations(self):
-        """Vérifie chaque minute les rôles temporaires expirés ET les promotions expirées."""
+        """Vérifie chaque minute les rôles temporaires, promotions, articles boutique et quêtes expirées."""
         maintenant = datetime.now()
 
+        # 1. Rôles temporaires expirés
         a_conserver = []
         roles_modifies = False
         for item in self.roles_temporaires:
@@ -396,15 +477,26 @@ class MarcoBot(commands.Bot):
             self.roles_temporaires = a_conserver
             sauvegarder_donnees_globales(self)
 
-        promo_modifiee = False
+        # 2. Quêtes expirées
+        quetes_modifiees = nettoyer_expirations_quetes(self)
+        if quetes_modifiees:
+            sauvegarder_donnees_globales(self)
+
+        # 3. Articles boutique et promotions expirées
+        boutique_modifiee = False
+        for gid in list(self.boutiques_serveurs.keys()):
+            if nettoyer_expirations_boutique(self, gid):
+                boutique_modifiee = True
+
         for articles in self.boutiques_serveurs.values():
             for article in articles:
                 exp_promo = article.get("promo_expiration")
                 if article.get("promo_pourcent", 0) > 0 and exp_promo and maintenant >= exp_promo:
                     article["promo_pourcent"] = 0
                     article["promo_expiration"] = None
-                    promo_modifiee = True
-        if promo_modifiee:
+                    boutique_modifiee = True
+
+        if boutique_modifiee:
             sauvegarder_boutiques_serveurs(self.boutiques_serveurs)
 
     @verifier_expirations.before_loop
@@ -413,11 +505,64 @@ class MarcoBot(commands.Bot):
 
 
 # ==========================================
-# UTILITAIRES DE CALCUL DE PRIX & PROMOS
+# UTILITAIRES DE CALCUL, EXPIRATIONS & QUÊTES
 # ==========================================
+
+def nettoyer_expirations_quetes(bot_instance) -> bool:
+    """Supprime les quêtes dont la date d'expiration est dépassée."""
+    maintenant = datetime.now()
+    actives = []
+    supprimees = False
+    for q in bot_instance.quetes_list:
+        exp = q.get("expiration")
+        if isinstance(exp, str):
+            try:
+                exp = datetime.fromisoformat(exp)
+                q["expiration"] = exp
+            except ValueError:
+                exp = None
+        if isinstance(exp, datetime) and maintenant >= exp:
+            supprimees = True
+        else:
+            actives.append(q)
+    if supprimees:
+        bot_instance.quetes_list = actives
+    return supprimees
+
+
+def nettoyer_expirations_boutique(bot_instance, guild_id: int) -> bool:
+    """Supprime les articles de boutique dont la date d'expiration est dépassée."""
+    articles = bot_instance.boutiques_serveurs.get(guild_id, [])
+    if not articles:
+        return False
+    maintenant = datetime.now()
+    restants = []
+    supprimes = False
+    for art in articles:
+        exp = art.get("expiration")
+        if isinstance(exp, str):
+            try:
+                exp = datetime.fromisoformat(exp)
+                art["expiration"] = exp
+            except ValueError:
+                exp = None
+        if isinstance(exp, datetime) and maintenant >= exp:
+            supprimes = True
+        else:
+            restants.append(art)
+    if supprimes:
+        bot_instance.boutiques_serveurs[guild_id] = restants
+    return supprimes
+
 
 def verifier_promo_article(article, boutiques_dict=None):
     exp = article.get("promo_expiration")
+    if isinstance(exp, str):
+        try:
+            exp = datetime.fromisoformat(exp)
+            article["promo_expiration"] = exp
+        except ValueError:
+            exp = None
     if article.get("promo_pourcent", 0) > 0 and exp and datetime.now() >= exp:
         article["promo_pourcent"] = 0
         article["promo_expiration"] = None
@@ -433,23 +578,6 @@ def calculer_prix_final(article, boutiques_dict=None):
         montant_enleve = round(prix_base * (promo / 100))
         return max(0, prix_base - montant_enleve)
     return prix_base
-
-
-def formater_temps_restant(expiration):
-    if not expiration:
-        return "Illimitée"
-    restant = expiration - datetime.now()
-    total_sec = int(restant.total_seconds())
-    if total_sec <= 0:
-        return "Expirée"
-    jours, reste = divmod(total_sec, 86400)
-    heures, reste = divmod(reste, 3600)
-    minutes = reste // 60
-    if jours > 0:
-        return f"{jours}j {heures}h"
-    if heures > 0:
-        return f"{heures}h {minutes}m"
-    return f"{max(1, minutes)}m"
 
 
 def est_quete_validee(bot_instance, user_id, quete):
@@ -541,7 +669,7 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
 
         if self.type_recompense == "role_limite":
             self.duree_input = discord.ui.TextInput(
-                label="Durée (ex: 30m, 2h ou 7j)",
+                label="Durée du rôle (ex: 30m, 2h, 7j)",
                 placeholder="Ex: 24h ou 7j ou 30m",
                 max_length=15
             )
@@ -553,6 +681,14 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
                 max_length=10
             )
             self.add_item(self.bonus_or_input)
+
+        self.expiration_article_input = discord.ui.TextInput(
+            label="Expire dans (ex: 30m, 2h, 7j • vide = jamais)",
+            placeholder="Laisse vide pour un article permanent",
+            required=False,
+            max_length=15
+        )
+        self.add_item(self.expiration_article_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -568,29 +704,12 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
         bonus_or_val = 0
 
         if self.type_recompense == "role_limite":
-            texte_duree = self.duree_input.value.strip().lower()
             try:
-                if texte_duree.endswith("m"):
-                    val = int(texte_duree[:-1].strip())
-                    duree_totale_minutes = val
-                    duree_affichage = f"{val} minute(s)"
-                elif texte_duree.endswith("h"):
-                    val = int(texte_duree[:-1].strip())
-                    duree_totale_minutes = val * 60
-                    duree_affichage = f"{val} heure(s)"
-                elif texte_duree.endswith("j") or texte_duree.endswith("d"):
-                    val = int(texte_duree[:-1].strip())
-                    duree_totale_minutes = val * 1440
-                    duree_affichage = f"{val} jour(s)"
-                else:
-                    val = int(texte_duree)
-                    duree_totale_minutes = val * 60
-                    duree_affichage = f"{val} heure(s)"
-                if val <= 0:
-                    raise ValueError
+                delta_role, duree_affichage = analyser_duree_delta(self.duree_input.value, defaut_unite="h")
+                duree_totale_minutes = max(1, int(delta_role.total_seconds() // 60))
             except ValueError:
                 await interaction.response.send_message(
-                    "❌ Format de durée invalide. Utilise par exemple `30m`, `2h` ou `7j`.",
+                    "❌ Format de durée de rôle invalide. Utilise par exemple `30m`, `2h` ou `7j`.",
                     ephemeral=True
                 )
                 return
@@ -604,6 +723,20 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
                 await interaction.response.send_message("❌ Le montant d'argent bonus doit être supérieur à 0.", ephemeral=True)
                 return
 
+        expiration_article = None
+        txt_exp_article = "jamais (permanent)"
+        if self.expiration_article_input.value.strip():
+            try:
+                delta_exp, lib_exp = analyser_duree_delta(self.expiration_article_input.value, defaut_unite="h")
+                expiration_article = datetime.now() + delta_exp
+                txt_exp_article = f"dans **{lib_exp}**"
+            except ValueError:
+                await interaction.response.send_message(
+                    "❌ Format d'expiration de l'article invalide. Utilise par exemple `30m`, `2h` ou `7j` (ou laisse vide).",
+                    ephemeral=True
+                )
+                return
+
         boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
         boutique_serveur.append({
             "nom": self.nom.value.strip(),
@@ -611,6 +744,7 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
             "prix": prix_val,
             "promo_pourcent": 0,
             "promo_expiration": None,
+            "expiration": expiration_article,
             "type_recompense": self.type_recompense,
             "role_id": self.role_choisi.id if self.role_choisi else None,
             "duree_totale_minutes": duree_totale_minutes,
@@ -628,7 +762,8 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
 
         await interaction.response.send_message(
             f"✅ Article **#{len(boutique_serveur)} - {self.nom.value.strip()}** (**{prix_val} or**) ajouté à la boutique !\n"
-            f"**Type :** {resume_map[self.type_recompense]}",
+            f"**Type :** {resume_map[self.type_recompense]}\n"
+            f"**Expiration boutique :** {txt_exp_article}",
             ephemeral=True
         )
 
@@ -722,27 +857,11 @@ class ConfigPromoBoutiqueModal(discord.ui.Modal, title="🔥 Appliquer une promo
 
         expiration = None
         txt_duree = "durée illimitée"
-        d_raw = self.duree.value.strip().lower()
-        if d_raw:
+        if self.duree.value.strip():
             try:
-                if d_raw.endswith("m"):
-                    v = int(d_raw[:-1])
-                    expiration = datetime.now() + timedelta(minutes=v)
-                    txt_duree = f"{v} minute(s)"
-                elif d_raw.endswith("h"):
-                    v = int(d_raw[:-1])
-                    expiration = datetime.now() + timedelta(hours=v)
-                    txt_duree = f"{v} heure(s)"
-                elif d_raw.endswith("j") or d_raw.endswith("d"):
-                    v = int(d_raw[:-1])
-                    expiration = datetime.now() + timedelta(days=v)
-                    txt_duree = f"{v} jour(s)"
-                else:
-                    v = int(d_raw)
-                    expiration = datetime.now() + timedelta(hours=v)
-                    txt_duree = f"{v} heure(s)"
-                if v <= 0:
-                    raise ValueError
+                delta_promo, lib_promo = analyser_duree_delta(self.duree.value, defaut_unite="h")
+                expiration = datetime.now() + delta_promo
+                txt_duree = lib_promo
             except ValueError:
                 await interaction.response.send_message("❌ Format de durée invalide (ex: `30m`, `2h`, `7j`).", ephemeral=True)
                 return
@@ -785,27 +904,53 @@ class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête")
     titre = discord.ui.TextInput(label="Titre de la quête", placeholder="Ex: 💬 Bavard du jour", max_length=80)
     description = discord.ui.TextInput(label="Objectif / Description", max_length=200)
     recompense_or = discord.ui.TextInput(label="Récompense en pièces d'or", placeholder="Ex: 75", max_length=10)
-    type_quete = discord.ui.TextInput(label="Type ('chat' ou 'vocal')", default="chat", max_length=10)
-    objectif_messages = discord.ui.TextInput(label="Messages requis (si chat) • 0h = unique", placeholder="Ex: 5", default="5", max_length=5)
+    type_quete = discord.ui.TextInput(label="Type ('chat' ou 'vocal') + msg si chat", placeholder="Ex: chat 5 ou vocal", default="chat 5", max_length=20)
+    expiration_input = discord.ui.TextInput(
+        label="Expire dans (ex: 30m, 2h, 24h, 7j • vide = jamais)",
+        placeholder="Laisse vide pour une quête permanente",
+        required=False,
+        max_length=15
+    )
 
     def __init__(self, bot_instance):
         super().__init__()
         self.bot_instance = bot_instance
 
     async def on_submit(self, interaction: discord.Interaction):
-        type_clean = self.type_quete.value.strip().lower()
+        morceaux = self.type_quete.value.strip().lower().split()
+        type_clean = morceaux[0] if morceaux else "chat"
         if type_clean not in ["chat", "vocal"]:
-            await interaction.response.send_message("❌ Le type doit être `chat` ou `vocal`.", ephemeral=True)
+            await interaction.response.send_message("❌ Le type doit commencer par `chat` ou `vocal`.", ephemeral=True)
             return
+
+        obj_msg = 5
+        if len(morceaux) > 1:
+            try:
+                obj_msg = max(1, int(morceaux[1]))
+            except ValueError:
+                obj_msg = 5
 
         try:
             gain = int(self.recompense_or.value.strip())
-            obj_msg = max(1, int(self.objectif_messages.value.strip()))
             if gain <= 0:
                 raise ValueError
         except ValueError:
-            await interaction.response.send_message("❌ La récompense et l'objectif doivent être des nombres valides.", ephemeral=True)
+            await interaction.response.send_message("❌ La récompense doit être un nombre supérieur à 0.", ephemeral=True)
             return
+
+        expiration_quete = None
+        txt_exp = "jamais (permanente)"
+        if self.expiration_input.value.strip():
+            try:
+                delta_q, lib_q = analyser_duree_delta(self.expiration_input.value, defaut_unite="h")
+                expiration_quete = datetime.now() + delta_q
+                txt_exp = f"dans **{lib_q}**"
+            except ValueError:
+                await interaction.response.send_message(
+                    "❌ Durée d'expiration invalide. Utilise par exemple `30m`, `2h`, `24h` ou `7j` (ou laisse vide).",
+                    ephemeral=True
+                )
+                return
 
         self.bot_instance.quetes_list.append({
             "id": str(uuid.uuid4())[:8],
@@ -815,12 +960,14 @@ class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête")
             "objectif_messages": obj_msg,
             "cooldown_heures": 24,
             "role_mention": None,
-            "type": type_clean
+            "type": type_clean,
+            "expiration": expiration_quete
         })
         sauvegarder_donnees_globales(self.bot_instance)
 
         await interaction.response.send_message(
-            f"✅ Quête **#{len(self.bot_instance.quetes_list)} - {self.titre.value.strip()}** ({type_clean}, +{gain} or) ajoutée !",
+            f"✅ Quête **#{len(self.bot_instance.quetes_list)} - {self.titre.value.strip()}** ({type_clean}, +{gain} or) ajoutée !\n"
+            f"**Expiration :** {txt_exp}",
             ephemeral=True
         )
 
@@ -833,14 +980,15 @@ class ConfigSupprimerQueteModal(discord.ui.Modal, title="🗑️ Supprimer une q
         self.bot_instance = bot_instance
 
     async def on_submit(self, interaction: discord.Interaction):
+        quetes_actives = self.bot_instance.get_quetes_actives()
         try:
             idx = int(self.numero.value.strip()) - 1
         except ValueError:
             await interaction.response.send_message("❌ Numéro invalide.", ephemeral=True)
             return
 
-        if 0 <= idx < len(self.bot_instance.quetes_list):
-            q = self.bot_instance.quetes_list.pop(idx)
+        if 0 <= idx < len(quetes_actives):
+            q = quetes_actives.pop(idx)
             sauvegarder_donnees_globales(self.bot_instance)
             await interaction.response.send_message(f"🗑️ Quête **#{idx + 1} - {q['titre']}** supprimée !", ephemeral=True)
         else:
@@ -1011,32 +1159,39 @@ def generer_embed_configuration(bot_instance, guild: discord.Guild, onglet: str 
     statut_ia = f"{'🟢 Activée' if ia_on else '🔴 Désactivée'} ({statut_cle_ia})"
 
     boutique_srv = bot_instance.get_boutique(guild.id)
+    quetes_actives = bot_instance.get_quetes_actives()
 
     if onglet == "boutique":
         embed = discord.Embed(
             title="⚙️ Configuration • 🛒 Gestion de la Boutique",
             description=(
-                f"**Articles configurés :** {len(boutique_srv)}\n"
-                "Utilise les boutons ci-dessous pour poster le panneau, ajouter un article, lancer une promo ou supprimer un article."
+                f"**Articles actifs :** {len(boutique_srv)}\n"
+                "Utilise les boutons ci-dessous pour poster le panneau, ajouter un article (permanent ou temporaire), lancer une promo ou supprimer un article."
             ),
             color=discord.Color.purple()
         )
         for idx, art in enumerate(boutique_srv[:15], start=1):
             pf = calculer_prix_final(art, bot_instance.boutiques_serveurs)
             promo_txt = f" 🔥 -{art['promo_pourcent']}%" if art.get("promo_pourcent", 0) > 0 else ""
-            embed.add_field(name=f"#{idx} — {art['nom']}", value=f"🪙 **{pf} or**{promo_txt} • {art['description'][:80]}", inline=False)
+            exp_txt = f" • ⏳ Expire dans {formater_temps_restant(art.get('expiration'))}" if art.get("expiration") else ""
+            embed.add_field(
+                name=f"#{idx} — {art['nom']}",
+                value=f"🪙 **{pf} or**{promo_txt}{exp_txt} • {art['description'][:75]}",
+                inline=False
+            )
         return embed
 
     if onglet == "quetes":
         embed = discord.Embed(
             title="⚙️ Configuration • 🌟 Gestion des Quêtes",
-            description=f"**Quêtes actives :** {len(bot_instance.quetes_list)}\nAjoute ou supprime des quêtes chat et vocales.",
+            description=f"**Quêtes actives :** {len(quetes_actives)}\nAjoute (avec expiration optionnelle) ou supprime des quêtes.",
             color=discord.Color.gold()
         )
-        for idx, q in enumerate(bot_instance.quetes_list[:15], start=1):
+        for idx, q in enumerate(quetes_actives[:15], start=1):
+            exp_txt = f" • ⏳ Expire dans {formater_temps_restant(q.get('expiration'))}" if q.get("expiration") else " • ♾️ Permanente"
             embed.add_field(
                 name=f"#{idx} — {q['titre']} (+{q['recompense_or']} or)",
-                value=f"Type : `{q.get('type', 'chat').upper()}` • {q['description'][:90]}",
+                value=f"Type : `{q.get('type', 'chat').upper()}`{exp_txt} • {q['description'][:80]}",
                 inline=False
             )
         return embed
@@ -1338,7 +1493,7 @@ def construire_embeds_boutique_et_panier(bot_instance, guild: discord.Guild, use
     if not boutique_serveur:
         embed_catalogue.add_field(
             name="Boutique vide",
-            value="Aucun article n'a encore été créé sur ce serveur.\n*(Les admins peuvent en ajouter via `/configuration`)*",
+            value="Aucun article disponible pour le moment.\n*(Les admins peuvent en ajouter via `/configuration`)*",
             inline=False
         )
     else:
@@ -1357,6 +1512,10 @@ def construire_embeds_boutique_et_panier(bot_instance, guild: discord.Guild, use
                 badge_recompense = f"\n💰 **Récompense :** +{article.get('bonus_or', 0)} pièces d'or"
             else:
                 badge_recompense = "\n🎒 **Récompense :** Objet virtuel"
+
+            exp_art = article.get("expiration")
+            if exp_art:
+                badge_recompense += f"\n⌛ **Expire dans :** {formater_temps_restant(exp_art)}"
 
             promo = article.get("promo_pourcent", 0)
             if promo > 0:
@@ -1482,7 +1641,7 @@ class AjouterAuPanierSelect(discord.ui.Select):
         index = int(self.values[0])
         boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
         if not (0 <= index < len(boutique_serveur)):
-            await interaction.response.send_message("❌ Cet article n'est plus disponible.", ephemeral=True)
+            await interaction.response.send_message("❌ Cet article a expiré ou n'est plus disponible.", ephemeral=True)
             return
 
         article = boutique_serveur[index]
@@ -1526,7 +1685,7 @@ class BoutiqueEtPanierView(discord.ui.View):
 
         if not items_a_livrer:
             panier.clear()
-            await interaction.response.send_message("❌ Articles indisponibles.", ephemeral=True)
+            await interaction.response.send_message("❌ Articles indisponibles ou expirés.", ephemeral=True)
             return
 
         user_id = interaction.user.id
@@ -1993,8 +2152,9 @@ async def on_message(message):
                 )
                 await message.channel.send(embed=embed_gagnant)
 
-    # 2. Progression des quêtes chat acceptées
-    for quete in bot.quetes_list:
+    # 2. Progression des quêtes chat actives acceptées
+    quetes_actives = bot.get_quetes_actives()
+    for quete in quetes_actives:
         if quete.get("type") == "chat":
             cle_suivi = (user_id, quete["id"])
             if cle_suivi not in bot.quetes_acceptees:
@@ -2052,7 +2212,8 @@ async def on_voice_state_update(member, before, after):
         return
     if before.channel is None and after.channel is not None:
         user_id = member.id
-        for quete in bot.quetes_list:
+        quetes_actives = bot.get_quetes_actives()
+        for quete in quetes_actives:
             if quete.get("type") == "vocal":
                 cle_suivi = (user_id, quete["id"])
                 if cle_suivi not in bot.quetes_acceptees:
@@ -2112,21 +2273,24 @@ async def ajouter_quiz(interaction: discord.Interaction):
 class QueteSelect(discord.ui.Select):
     def __init__(self, bot_instance):
         self.bot_instance = bot_instance
+        quetes_actives = self.bot_instance.get_quetes_actives()
         options = []
-        for index, quete in enumerate(self.bot_instance.quetes_list[:25]):
+        for index, quete in enumerate(quetes_actives[:25]):
             type_q = quete.get("type", "chat").upper()
             emoji = "🎙️" if type_q == "VOCAL" else "💬"
-            desc = f"{quete['description']} (+{quete['recompense_or']} or • {type_q})"
+            exp_txt = f" • Exp: {formater_temps_restant(quete.get('expiration'))}" if quete.get("expiration") else ""
+            desc = f"{quete['description']} (+{quete['recompense_or']} or • {type_q}{exp_txt})"
             options.append(discord.SelectOption(label=quete["titre"][:100], description=desc[:100], value=str(index), emoji=emoji))
         super().__init__(placeholder="Choisis une quête à accepter...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
+        quetes_actives = self.bot_instance.get_quetes_actives()
         index = int(self.values[0])
-        if not (0 <= index < len(self.bot_instance.quetes_list)):
-            await interaction.response.send_message("❌ Cette quête n'existe plus.", ephemeral=True)
+        if not (0 <= index < len(quetes_actives)):
+            await interaction.response.send_message("❌ Cette quête a expiré ou n'existe plus.", ephemeral=True)
             return
 
-        quete = self.bot_instance.quetes_list[index]
+        quete = quetes_actives[index]
         user_id = interaction.user.id
         cle_suivi = (user_id, quete["id"])
 
@@ -2145,13 +2309,14 @@ class QueteSelect(discord.ui.Select):
 class DynamicQueteView(discord.ui.View):
     def __init__(self, bot_instance):
         super().__init__(timeout=None)
-        if bot_instance.quetes_list:
+        if bot_instance.get_quetes_actives():
             self.add_item(QueteSelect(bot_instance))
 
 
 @bot.tree.command(name="quetes_journalieres", description="Voir et accepter les quêtes journalières.")
 @app_commands.describe(role_a_mentionner="Rôle optionnel à mentionner")
 async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionner: discord.Role = None):
+    quetes_actives = bot.get_quetes_actives()
     embed = discord.Embed(
         title="🌟 Quêtes Journalières",
         description="Sélectionne une quête dans le menu déroulant ci-dessous pour **l'accepter** avant de l'accomplir !",
@@ -2160,14 +2325,15 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
     content_text = f"{role_a_mentionner.mention} 📢 **Nouvelles quêtes disponibles !**" if role_a_mentionner else None
     allowed = discord.AllowedMentions(roles=True, everyone=True)
 
-    if not bot.quetes_list:
-        embed.add_field(name="Aucune quête", value="Reviens plus tard !", inline=False)
+    if not quetes_actives:
+        embed.add_field(name="Aucune quête active", value="Reviens plus tard !", inline=False)
         await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
     else:
-        for i, q in enumerate(bot.quetes_list[:25], start=1):
+        for i, q in enumerate(quetes_actives[:25], start=1):
+            exp_ligne = f"\n**Expire dans :** ⏳ {formater_temps_restant(q.get('expiration'))}" if q.get("expiration") else ""
             embed.add_field(
                 name=f"Quête #{i} : {q['titre']}",
-                value=f"**Objectif :** {q['description']}\n**Récompense :** {q['recompense_or']} pièces d'or\n**Type :** {q.get('type', 'chat').upper()}",
+                value=f"**Objectif :** {q['description']}\n**Récompense :** {q['recompense_or']} pièces d'or\n**Type :** {q.get('type', 'chat').upper()}{exp_ligne}",
                 inline=False
             )
         await interaction.response.send_message(content=content_text, embed=embed, view=DynamicQueteView(bot), allowed_mentions=allowed)
@@ -2225,8 +2391,7 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
 
 
 # 5. /solde
-# 5. /solde
-@bot.tree.command(name="solde", description="Solde, travail, casino, cartes, inventaire et remboursements.")
+@bot.tree.command(name="solde", description="Solde, travail, casino, cartes et achats.")
 async def solde(interaction: discord.Interaction, membre: discord.Member = None):
     cible = membre or interaction.user
     or_actuel = bot.user_money.get(cible.id, 0)
