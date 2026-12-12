@@ -1169,7 +1169,7 @@ class ConfigurationView(discord.ui.View):
     async def poster_panneau_boutique(self, interaction: discord.Interaction):
         boutique_serveur = self.bot_instance.get_boutique(interaction.guild.id)
         embed = discord.Embed(
-            title="Bienvenue dans la boutique officielle",
+            title="🏪 Bienvenue dans la boutique officielle",
             description="Ajoute des articles dans ton panier puis valide ta commande pour obtenir des rôles, coffres d'or et objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
             color=discord.Color.gold()
         )
