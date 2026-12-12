@@ -9,7 +9,7 @@ import unicodedata
 from datetime import datetime, timedelta
 
 DISCORD_TOKEN=os.getenv("DISCORD_TOKEN")
-GROQ_API_KEY=gsk_ta_cle_groq_ici
+GROQ_API_KEY=os.getenv("GROQ_API_KEY")
 
 try:
     from groq import AsyncGroq
