@@ -8,6 +8,11 @@ import uuid
 import unicodedata
 from datetime import datetime, timedelta
 
+try:
+    from groq import AsyncGroq
+except ImportError:
+    AsyncGroq = None
+
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
@@ -36,14 +41,16 @@ def normaliser_texte(texte: str) -> str:
 # ==========================================
 
 def charger_config_serveurs():
-    """Charge la configuration des salons (général et quiz) depuis le fichier JSON."""
+    """Charge la configuration des salons (général, quiz, IA) et l'état IA depuis le JSON."""
     if not os.path.exists(FICHIER_CONFIG):
-        return {}, {}
+        return {}, {}, {}, {}
     try:
         with open(FICHIER_CONFIG, "r", encoding="utf-8") as f:
             data = json.load(f)
             salons_messages = {}
             salons_quiz = {}
+            salons_ia = {}
+            ia_active = {}
             for guild_id_str, val in data.items():
                 gid = int(guild_id_str)
                 if isinstance(val, int):
@@ -53,19 +60,29 @@ def charger_config_serveurs():
                         salons_messages[gid] = int(val["salon_messages"])
                     if val.get("salon_quiz"):
                         salons_quiz[gid] = int(val["salon_quiz"])
-            return salons_messages, salons_quiz
+                    if val.get("salon_ia"):
+                        salons_ia[gid] = int(val["salon_ia"])
+                    ia_active[gid] = bool(val.get("ia_active", True))
+            return salons_messages, salons_quiz, salons_ia, ia_active
     except (json.JSONDecodeError, OSError, ValueError):
-        return {}, {}
+        return {}, {}, {}, {}
 
 
-def sauvegarder_config_serveurs(salons_messages_dict, salons_quiz_dict):
-    """Enregistre la configuration des salons dans le fichier JSON."""
-    tous_gids = set(salons_messages_dict.keys()) | set(salons_quiz_dict.keys())
+def sauvegarder_config_serveurs(salons_messages_dict, salons_quiz_dict, salons_ia_dict, ia_active_dict):
+    """Enregistre la configuration des salons et de l'IA dans le fichier JSON."""
+    tous_gids = (
+        set(salons_messages_dict.keys())
+        | set(salons_quiz_dict.keys())
+        | set(salons_ia_dict.keys())
+        | set(ia_active_dict.keys())
+    )
     data_a_sauver = {}
     for gid in tous_gids:
         data_a_sauver[str(gid)] = {
             "salon_messages": salons_messages_dict.get(gid),
-            "salon_quiz": salons_quiz_dict.get(gid)
+            "salon_quiz": salons_quiz_dict.get(gid),
+            "salon_ia": salons_ia_dict.get(gid),
+            "ia_active": ia_active_dict.get(gid, True)
         }
     with open(FICHIER_CONFIG, "w", encoding="utf-8") as f:
         json.dump(data_a_sauver, f, indent=4, ensure_ascii=False)
@@ -232,7 +249,16 @@ class MarcoBot(commands.Bot):
         self.cartes_list = donnees.get("cartes_list", cartes_par_defaut)
 
         self.boutiques_serveurs = charger_boutiques_serveurs()
-        self.salons_messages_serveurs, self.salons_quiz_serveurs = charger_config_serveurs()
+        (
+            self.salons_messages_serveurs,
+            self.salons_quiz_serveurs,
+            self.salons_ia_serveurs,
+            self.ia_active_serveurs
+        ) = charger_config_serveurs()
+
+        # Client Groq IA (optionnel selon GROQ_API_KEY)
+        groq_key = os.getenv("GROQ_API_KEY")
+        self.groq_client = AsyncGroq(api_key=groq_key) if (AsyncGroq and groq_key) else None
 
         # Paniers par membre et serveur : {(guild_id, user_id): {nom_article: quantite}}
         self.paniers = {}
@@ -281,22 +307,26 @@ class MarcoBot(commands.Bot):
         self.quetes_acceptees = set()
         self.progression_messages = {}
         self.verrou_quetes = set()
-
-        # Quiz actifs par salon : {channel_id: {"question": str, "reponse": str, "recompense_or": int}}
         self.quiz_actifs = {}
 
     def get_boutique(self, guild_id: int) -> list:
-        """Retourne la liste des articles de la boutique du serveur donné."""
         if guild_id not in self.boutiques_serveurs:
             self.boutiques_serveurs[guild_id] = []
         return self.boutiques_serveurs[guild_id]
 
     def get_panier(self, guild_id: int, user_id: int) -> dict:
-        """Retourne le panier {nom_article: quantite} d'un membre sur un serveur."""
         cle = (guild_id, user_id)
         if cle not in self.paniers:
             self.paniers[cle] = {}
         return self.paniers[cle]
+
+    def sauver_config(self):
+        sauvegarder_config_serveurs(
+            self.salons_messages_serveurs,
+            self.salons_quiz_serveurs,
+            self.salons_ia_serveurs,
+            self.ia_active_serveurs
+        )
 
     async def setup_hook(self):
         self.add_view(PanneauBoutiqueView(self))
@@ -388,7 +418,6 @@ def formater_temps_restant(expiration):
 
 
 def est_quete_validee(bot_instance, user_id, quete):
-    """Vérifie si l'utilisateur a déjà validé cette quête (cooldown ou unique)."""
     cle = (user_id, quete["id"])
     if cle in bot_instance.verrou_quetes:
         return True
@@ -402,7 +431,7 @@ def est_quete_validee(bot_instance, user_id, quete):
 
 
 # ==========================================
-# MODALS & SÉLECTEURS ADMIN POUR /configuration
+# MODALS & SÉLECTEURS TOUT-EN-UN POUR /configuration
 # ==========================================
 
 class ConfigAjouterObjetModal(discord.ui.Modal):
@@ -523,11 +552,7 @@ class ConfigAjouterObjetModal(discord.ui.Modal):
 
 class ConfigRoleArticleSelect(discord.ui.RoleSelect):
     def __init__(self, bot_instance, guild_id: int, type_recompense: str):
-        super().__init__(
-            placeholder="🎭 Sélectionne le rôle à attribuer...",
-            min_values=1,
-            max_values=1
-        )
+        super().__init__(placeholder="🎭 Sélectionne le rôle à attribuer...", min_values=1, max_values=1)
         self.bot_instance = bot_instance
         self.guild_id = guild_id
         self.type_recompense = type_recompense
@@ -550,44 +575,19 @@ class ConfigTypeArticleSelect(discord.ui.Select):
         self.bot_instance = bot_instance
         self.guild_id = guild_id
         options = [
-            discord.SelectOption(
-                label="Rôle illimité",
-                description="Attribue un rôle de façon permanente à l'acheteur",
-                value="role_illimite",
-                emoji="♾️"
-            ),
-            discord.SelectOption(
-                label="Rôle limité",
-                description="Attribue un rôle pour une durée définie (minutes, heures, jours)",
-                value="role_limite",
-                emoji="⏳"
-            ),
-            discord.SelectOption(
-                label="Objet virtuel",
-                description="Ajoute un objet collector dans l'inventaire du membre",
-                value="objet",
-                emoji="🎒"
-            ),
-            discord.SelectOption(
-                label="Argent bonus",
-                description="Donne un coffre de pièces d'or à l'acheteur",
-                value="or",
-                emoji="💰"
-            )
+            discord.SelectOption(label="Rôle illimité", description="Attribue un rôle de façon permanente", value="role_illimite", emoji="♾️"),
+            discord.SelectOption(label="Rôle limité", description="Attribue un rôle pour une durée définie", value="role_limite", emoji="⏳"),
+            discord.SelectOption(label="Objet virtuel", description="Ajoute un objet dans l'inventaire", value="objet", emoji="🎒"),
+            discord.SelectOption(label="Argent bonus", description="Donne un coffre de pièces d'or", value="or", emoji="💰")
         ]
-        super().__init__(
-            placeholder="Choisis le type d'article à créer...",
-            min_values=1,
-            max_values=1,
-            options=options
-        )
+        super().__init__(placeholder="Choisis le type d'article à créer...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
         type_choisi = self.values[0]
         if type_choisi in ["role_illimite", "role_limite"]:
             libelle = "illimité" if type_choisi == "role_illimite" else "limité"
             await interaction.response.send_message(
-                f"🎭 Choisis maintenant le rôle **{libelle}** à associer à cet article :",
+                f"🎭 Choisis maintenant le rôle **{libelle}** à associer :",
                 view=ConfigRoleArticleView(self.bot_instance, self.guild_id, type_choisi),
                 ephemeral=True
             )
@@ -603,86 +603,99 @@ class ConfigTypeArticleView(discord.ui.View):
         self.add_item(ConfigTypeArticleSelect(bot_instance, guild_id))
 
 
-class ConfigAjouterQuizModal(discord.ui.Modal, title="🧠 Ajouter une question de quiz"):
-    question = discord.ui.TextInput(
-        label="Question du quiz",
-        placeholder="Ex: Quelle est la capitale du Togo ?",
-        max_length=250
-    )
-    bonne_reponse = discord.ui.TextInput(
-        label="Bonne réponse attendue dans le chat",
-        placeholder="Ex: Lomé",
-        max_length=100
-    )
-    recompense_or = discord.ui.TextInput(
-        label="Récompense en pièces d'or",
-        placeholder="Ex: 100",
-        default="50",
-        max_length=10
-    )
+class ConfigPromoBoutiqueModal(discord.ui.Modal, title="🔥 Appliquer une promotion boutique"):
+    numero = discord.ui.TextInput(label="Numéro de l'article (1, 2, 3...)", placeholder="Ex: 1", max_length=5)
+    reduction = discord.ui.TextInput(label="Réduction en % (0 pour annuler)", placeholder="Ex: 50", max_length=3)
+    duree = discord.ui.TextInput(label="Durée (ex: 30m, 2h, 7j - vide = illimitée)", required=False, max_length=15)
 
-    def __init__(self, bot_instance):
+    def __init__(self, bot_instance, guild_id: int):
         super().__init__()
         self.bot_instance = bot_instance
+        self.guild_id = guild_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        q_clean = self.question.value.strip()
-        rep_clean = self.bonne_reponse.value.strip()
+        boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
         try:
-            gain = int(self.recompense_or.value.strip())
-            if gain <= 0:
-                raise ValueError
+            idx = int(self.numero.value.strip()) - 1
+            pct = int(self.reduction.value.strip())
         except ValueError:
-            await interaction.response.send_message("❌ La récompense en pièces d'or doit être un nombre supérieur à 0.", ephemeral=True)
+            await interaction.response.send_message("❌ Numéro ou pourcentage invalide.", ephemeral=True)
             return
 
-        self.bot_instance.quiz_list.append({
-            "question": q_clean,
-            "reponse": rep_clean,
-            "recompense_or": gain
-        })
-        sauvegarder_donnees_globales(self.bot_instance)
+        if not (0 <= idx < len(boutique_serveur)):
+            await interaction.response.send_message("❌ Numéro d'article introuvable.", ephemeral=True)
+            return
+        if not (0 <= pct <= 100):
+            await interaction.response.send_message("❌ La réduction doit être entre 0 et 100%.", ephemeral=True)
+            return
 
+        article = boutique_serveur[idx]
+        if pct == 0:
+            article["promo_pourcent"] = 0
+            article["promo_expiration"] = None
+            sauvegarder_boutiques_serveurs(self.bot_instance.boutiques_serveurs)
+            await interaction.response.send_message(f"🔄 Promo retirée sur **{article['nom']}**.", ephemeral=True)
+            return
+
+        expiration = None
+        txt_duree = "durée illimitée"
+        d_raw = self.duree.value.strip().lower()
+        if d_raw:
+            try:
+                if d_raw.endswith("m"):
+                    v = int(d_raw[:-1])
+                    expiration = datetime.now() + timedelta(minutes=v)
+                    txt_duree = f"{v} minute(s)"
+                elif d_raw.endswith("h"):
+                    v = int(d_raw[:-1])
+                    expiration = datetime.now() + timedelta(hours=v)
+                    txt_duree = f"{v} heure(s)"
+                elif d_raw.endswith("j") or d_raw.endswith("d"):
+                    v = int(d_raw[:-1])
+                    expiration = datetime.now() + timedelta(days=v)
+                    txt_duree = f"{v} jour(s)"
+                else:
+                    v = int(d_raw)
+                    expiration = datetime.now() + timedelta(hours=v)
+                    txt_duree = f"{v} heure(s)"
+                if v <= 0:
+                    raise ValueError
+            except ValueError:
+                await interaction.response.send_message("❌ Format de durée invalide (ex: `30m`, `2h`, `7j`).", ephemeral=True)
+                return
+
+        article["promo_pourcent"] = pct
+        article["promo_expiration"] = expiration
+        sauvegarder_boutiques_serveurs(self.bot_instance.boutiques_serveurs)
+        prix_final = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
         await interaction.response.send_message(
-            f"✅ Quiz ajouté et sauvegardé (Numéro **#{len(self.bot_instance.quiz_list)}**) !\n"
-            f"**Question :** {q_clean}\n"
-            f"**Réponse attendue :** `{rep_clean}`\n"
-            f"**Récompense :** 🪙 **{gain} pièces d'or**",
+            f"🔥 Promo **-{pct}%** appliquée sur **{article['nom']}** ({txt_duree}) ➔ **{prix_final} or** !",
             ephemeral=True
         )
 
 
-class ConfigSupprimerQuizModal(discord.ui.Modal, title="🗑️ Supprimer un quiz"):
-    numero_input = discord.ui.TextInput(
-        label="Numéro du quiz à supprimer (voir /liste_quiz)",
-        placeholder="Ex: 1",
-        max_length=5
-    )
+class ConfigSupprimerArticleModal(discord.ui.Modal, title="🗑️ Supprimer un article boutique"):
+    numero = discord.ui.TextInput(label="Numéro de l'article à supprimer", placeholder="Ex: 1", max_length=5)
 
-    def __init__(self, bot_instance):
+    def __init__(self, bot_instance, guild_id: int):
         super().__init__()
         self.bot_instance = bot_instance
+        self.guild_id = guild_id
 
     async def on_submit(self, interaction: discord.Interaction):
+        boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
         try:
-            numero = int(self.numero_input.value.strip())
+            idx = int(self.numero.value.strip()) - 1
         except ValueError:
             await interaction.response.send_message("❌ Numéro invalide.", ephemeral=True)
             return
 
-        index = numero - 1
-        if 0 <= index < len(self.bot_instance.quiz_list):
-            quiz_supprime = self.bot_instance.quiz_list.pop(index)
-            sauvegarder_donnees_globales(self.bot_instance)
-            await interaction.response.send_message(
-                f"🗑️ Quiz **#{numero}** supprimé : **{quiz_supprime['question']}**",
-                ephemeral=True
-            )
+        if 0 <= idx < len(boutique_serveur):
+            art = boutique_serveur.pop(idx)
+            sauvegarder_boutiques_serveurs(self.bot_instance.boutiques_serveurs)
+            await interaction.response.send_message(f"🗑️ Article **{art['nom']}** supprimé de la boutique.", ephemeral=True)
         else:
-            await interaction.response.send_message(
-                f"❌ Numéro invalide. Il y a actuellement **{len(self.bot_instance.quiz_list)}** quiz enregistré(s).",
-                ephemeral=True
-            )
+            await interaction.response.send_message("❌ Numéro d'article introuvable.", ephemeral=True)
 
 
 class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête"):
@@ -690,7 +703,7 @@ class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête")
     description = discord.ui.TextInput(label="Objectif / Description", max_length=200)
     recompense_or = discord.ui.TextInput(label="Récompense en pièces d'or", placeholder="Ex: 75", max_length=10)
     type_quete = discord.ui.TextInput(label="Type ('chat' ou 'vocal')", default="chat", max_length=10)
-    objectif_messages = discord.ui.TextInput(label="Messages requis (si chat)", default="5", max_length=5)
+    objectif_messages = discord.ui.TextInput(label="Messages requis (si chat) • 0h = unique", placeholder="Ex: 5", default="5", max_length=5)
 
     def __init__(self, bot_instance):
         super().__init__()
@@ -724,14 +737,13 @@ class ConfigAjouterQueteModal(discord.ui.Modal, title="🌟 Ajouter une quête")
         sauvegarder_donnees_globales(self.bot_instance)
 
         await interaction.response.send_message(
-            f"✅ Quête **{self.titre.value.strip()}** ({type_clean}, +{gain} or) ajoutée !",
+            f"✅ Quête **#{len(self.bot_instance.quetes_list)} - {self.titre.value.strip()}** ({type_clean}, +{gain} or) ajoutée !",
             ephemeral=True
         )
 
 
-class ConfigGererOrModal(discord.ui.Modal, title="💰 Donner ou retirer de l'or"):
-    user_id_input = discord.ui.TextInput(label="ID Discord du membre", placeholder="Ex: 123456789012345678", max_length=25)
-    montant_input = discord.ui.TextInput(label="Montant (+ pour donner, - pour retirer)", placeholder="Ex: 100 ou -50", max_length=10)
+class ConfigSupprimerQueteModal(discord.ui.Modal, title="🗑️ Supprimer une quête"):
+    numero = discord.ui.TextInput(label="Numéro de la quête à supprimer", placeholder="Ex: 1", max_length=5)
 
     def __init__(self, bot_instance):
         super().__init__()
@@ -739,16 +751,155 @@ class ConfigGererOrModal(discord.ui.Modal, title="💰 Donner ou retirer de l'or
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            uid = int(self.user_id_input.value.strip())
-            delta = int(self.montant_input.value.strip())
+            idx = int(self.numero.value.strip()) - 1
         except ValueError:
-            await interaction.response.send_message("❌ ID ou montant invalide.", ephemeral=True)
+            await interaction.response.send_message("❌ Numéro invalide.", ephemeral=True)
             return
 
-        nouveau_solde = max(0, self.bot_instance.user_money.get(uid, 0) + delta)
-        self.bot_instance.user_money[uid] = nouveau_solde
+        if 0 <= idx < len(self.bot_instance.quetes_list):
+            q = self.bot_instance.quetes_list.pop(idx)
+            sauvegarder_donnees_globales(self.bot_instance)
+            await interaction.response.send_message(f"🗑️ Quête **#{idx + 1} - {q['titre']}** supprimée !", ephemeral=True)
+        else:
+            await interaction.response.send_message("❌ Numéro de quête introuvable.", ephemeral=True)
+
+
+class ConfigAjouterQuizModal(discord.ui.Modal, title="🧠 Ajouter une question de quiz"):
+    question = discord.ui.TextInput(label="Question du quiz", placeholder="Ex: Quelle est la capitale du Togo ?", max_length=250)
+    bonne_reponse = discord.ui.TextInput(label="Bonne réponse attendue dans le chat", placeholder="Ex: Lomé", max_length=100)
+    recompense_or = discord.ui.TextInput(label="Récompense en pièces d'or", placeholder="Ex: 100", default="50", max_length=10)
+
+    def __init__(self, bot_instance):
+        super().__init__()
+        self.bot_instance = bot_instance
+
+    async def on_submit(self, interaction: discord.Interaction):
+        q_clean = self.question.value.strip()
+        rep_clean = self.bonne_reponse.value.strip()
+        try:
+            gain = int(self.recompense_or.value.strip())
+            if gain <= 0:
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message("❌ La récompense doit être un nombre supérieur à 0.", ephemeral=True)
+            return
+
+        self.bot_instance.quiz_list.append({
+            "question": q_clean,
+            "reponse": rep_clean,
+            "recompense_or": gain
+        })
         sauvegarder_donnees_globales(self.bot_instance)
 
+        await interaction.response.send_message(
+            f"✅ Quiz ajouté (Numéro **#{len(self.bot_instance.quiz_list)}**) !\n"
+            f"**Question :** {q_clean}\n"
+            f"**Réponse attendue :** `{rep_clean}`\n"
+            f"**Récompense :** 🪙 **{gain} pièces d'or**",
+            ephemeral=True
+        )
+
+
+class ConfigSupprimerQuizModal(discord.ui.Modal, title="🗑️ Supprimer un quiz"):
+    numero_input = discord.ui.TextInput(label="Numéro du quiz à supprimer", placeholder="Ex: 1", max_length=5)
+
+    def __init__(self, bot_instance):
+        super().__init__()
+        self.bot_instance = bot_instance
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            numero = int(self.numero_input.value.strip())
+        except ValueError:
+            await interaction.response.send_message("❌ Numéro invalide.", ephemeral=True)
+            return
+
+        index = numero - 1
+        if 0 <= index < len(self.bot_instance.quiz_list):
+            quiz_supprime = self.bot_instance.quiz_list.pop(index)
+            sauvegarder_donnees_globales(self.bot_instance)
+            await interaction.response.send_message(
+                f"🗑️ Quiz **#{numero}** supprimé : **{quiz_supprime['question']}**",
+                ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                f"❌ Numéro invalide. Il y a actuellement **{len(self.bot_instance.quiz_list)}** quiz enregistré(s).",
+                ephemeral=True
+            )
+
+
+class ConfigAjouterCarteModal(discord.ui.Modal, title="🃏 Ajouter une carte à collectionner"):
+    nom = discord.ui.TextInput(label="Nom de la carte", placeholder="Ex: Tortank", max_length=80)
+    rarete = discord.ui.TextInput(label="Rareté", placeholder="Ex: Commun, Rare, Épique, Légendaire", max_length=30)
+    description = discord.ui.TextInput(label="Description", style=discord.TextStyle.paragraph, max_length=200)
+    lien_image = discord.ui.TextInput(label="URL de l'image (https://...)", placeholder="https://...", max_length=300)
+
+    def __init__(self, bot_instance):
+        super().__init__()
+        self.bot_instance = bot_instance
+
+    async def on_submit(self, interaction: discord.Interaction):
+        self.bot_instance.cartes_list.append({
+            "nom": self.nom.value.strip(),
+            "rarete": self.rarete.value.strip().capitalize(),
+            "description": self.description.value.strip(),
+            "image": self.lien_image.value.strip()
+        })
+        sauvegarder_donnees_globales(self.bot_instance)
+        await interaction.response.send_message(f"🃏 Carte **{self.nom.value.strip()}** ajoutée avec succès !", ephemeral=True)
+
+
+class ConfigGererOrModal(discord.ui.Modal):
+    def __init__(self, bot_instance, mode: str):
+        titres = {
+            "donner": "💰 Donner des pièces d'or",
+            "retirer": "➖ Retirer des pièces d'or",
+            "definir": "⚙️ Fixer exactement le solde d'or"
+        }
+        super().__init__(title=titres.get(mode, "💰 Gérer l'or"))
+        self.bot_instance = bot_instance
+        self.mode = mode
+
+        self.user_id_input = discord.ui.TextInput(
+            label="ID Discord du membre (clic droit > Copier ID)",
+            placeholder="Ex: 123456789012345678",
+            max_length=25
+        )
+        self.montant_input = discord.ui.TextInput(
+            label="Montant en pièces d'or",
+            placeholder="Ex: 100",
+            max_length=10
+        )
+        self.add_item(self.user_id_input)
+        self.add_item(self.montant_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            uid = int(self.user_id_input.value.strip())
+            montant = int(self.montant_input.value.strip())
+        except ValueError:
+            await interaction.response.send_message("❌ ID Discord ou montant invalide.", ephemeral=True)
+            return
+
+        if self.mode == "donner":
+            if montant <= 0:
+                await interaction.response.send_message("❌ Le montant doit être supérieur à 0.", ephemeral=True)
+                return
+            self.bot_instance.user_money[uid] = self.bot_instance.user_money.get(uid, 0) + montant
+        elif self.mode == "retirer":
+            if montant <= 0:
+                await interaction.response.send_message("❌ Le montant doit être supérieur à 0.", ephemeral=True)
+                return
+            self.bot_instance.user_money[uid] = max(0, self.bot_instance.user_money.get(uid, 0) - montant)
+        elif self.mode == "definir":
+            if montant < 0:
+                await interaction.response.send_message("❌ Le montant ne peut pas être négatif.", ephemeral=True)
+                return
+            self.bot_instance.user_money[uid] = montant
+
+        sauvegarder_donnees_globales(self.bot_instance)
+        nouveau_solde = self.bot_instance.user_money[uid]
         await interaction.response.send_message(
             f"✅ Solde de `<@{uid}>` mis à jour : **{nouveau_solde} pièces d'or**.",
             ephemeral=True
@@ -756,56 +907,121 @@ class ConfigGererOrModal(discord.ui.Modal, title="💰 Donner ou retirer de l'or
 
 
 # ==========================================
-# VUE INTERACTIVE DE CONFIGURATION (/configuration)
+# VUE INTERACTIVE TOUT-EN-UN (/configuration)
 # ==========================================
 
-def generer_embed_configuration(bot_instance, guild: discord.Guild) -> discord.Embed:
+def generer_embed_configuration(bot_instance, guild: discord.Guild, onglet: str = "salons") -> discord.Embed:
     salon_actuel_id = bot_instance.salons_messages_serveurs.get(guild.id)
     salon_actuel = guild.get_channel(salon_actuel_id) if salon_actuel_id else None
-    etat_salon = salon_actuel.mention if salon_actuel else "*Aucun salon spécifique (salon actif ou système)*"
+    etat_salon = salon_actuel.mention if salon_actuel else "*Salon actif ou système*"
 
     salon_quiz_id = bot_instance.salons_quiz_serveurs.get(guild.id)
     salon_quiz = guild.get_channel(salon_quiz_id) if salon_quiz_id else None
-    etat_salon_quiz = salon_quiz.mention if salon_quiz else "*Aucun salon dédié (le quiz se lance dans le salon où `/quiz` est tapé)*"
+    etat_salon_quiz = salon_quiz.mention if salon_quiz else "*Salon où `/quiz` est tapé*"
 
-    nb_articles = len(bot_instance.get_boutique(guild.id))
+    salon_ia_id = bot_instance.salons_ia_serveurs.get(guild.id)
+    salon_ia = guild.get_channel(salon_ia_id) if salon_ia_id else None
+    etat_salon_ia = salon_ia.mention if salon_ia else "*Tous les salons (quand @mentionné)*"
 
+    ia_on = bot_instance.ia_active_serveurs.get(guild.id, True)
+    statut_cle_ia = "✅ Clé Groq connectée" if bot_instance.groq_client else "⚠️ `GROQ_API_KEY` manquante dans `.env`"
+    statut_ia = f"{'🟢 Activée' if ia_on else '🔴 Désactivée'} ({statut_cle_ia})"
+
+    boutique_srv = bot_instance.get_boutique(guild.id)
+
+    if onglet == "boutique":
+        embed = discord.Embed(
+            title="⚙️ Configuration • 🛒 Gestion de la Boutique",
+            description=(
+                f"**Articles configurés :** {len(boutique_srv)}\n"
+                "Utilise les boutons ci-dessous pour poster le panneau, ajouter un article, lancer une promo ou supprimer un article."
+            ),
+            color=discord.Color.purple()
+        )
+        for idx, art in enumerate(boutique_srv[:15], start=1):
+            pf = calculer_prix_final(art, bot_instance.boutiques_serveurs)
+            promo_txt = f" 🔥 -{art['promo_pourcent']}%" if art.get("promo_pourcent", 0) > 0 else ""
+            embed.add_field(name=f"#{idx} — {art['nom']}", value=f"🪙 **{pf} or**{promo_txt} • {art['description'][:80]}", inline=False)
+        return embed
+
+    if onglet == "quetes":
+        embed = discord.Embed(
+            title="⚙️ Configuration • 🌟 Gestion des Quêtes",
+            description=f"**Quêtes actives :** {len(bot_instance.quetes_list)}\nAjoute ou supprime des quêtes chat et vocales.",
+            color=discord.Color.gold()
+        )
+        for idx, q in enumerate(bot_instance.quetes_list[:15], start=1):
+            embed.add_field(
+                name=f"#{idx} — {q['titre']} (+{q['recompense_or']} or)",
+                value=f"Type : `{q.get('type', 'chat').upper()}` • {q['description'][:90]}",
+                inline=False
+            )
+        return embed
+
+    if onglet == "quiz":
+        embed = discord.Embed(
+            title="⚙️ Configuration • 🧠 Gestion des Quiz",
+            description=(
+                f"**Salon dédié aux quiz :** {etat_salon_quiz}\n"
+                f"**Quiz enregistrés :** {len(bot_instance.quiz_list)}"
+            ),
+            color=discord.Color.blue()
+        )
+        for idx, q in enumerate(bot_instance.quiz_list[:15], start=1):
+            embed.add_field(
+                name=f"Quiz #{idx} — 🪙 {q.get('recompense_or', 50)} or",
+                value=f"**Q :** {q['question']}\n**R :** `{q['reponse']}`",
+                inline=False
+            )
+        return embed
+
+    if onglet == "economie":
+        embed = discord.Embed(
+            title="⚙️ Configuration • 💰 Économie & Cartes",
+            description=(
+                f"**Cartes enregistrées :** {len(bot_instance.cartes_list)}\n"
+                "Gère l'or des membres (donner, retirer, fixer) ou ajoute de nouvelles cartes à collectionner."
+            ),
+            color=discord.Color.green()
+        )
+        return embed
+
+    # Onglet par défaut : "salons"
     return discord.Embed(
-        title="⚙️ Configuration complète de marcobot",
+        title="⚙️ Configuration complète de marcobot • 📢 Salons & IA",
         description=(
             f"**Salon des messages :** {etat_salon}\n"
             f"**Salon dédié aux quiz :** {etat_salon_quiz}\n"
-            f"**Articles boutique :** {nb_articles} • **Quêtes :** {len(bot_instance.quetes_list)} • **Quiz :** {len(bot_instance.quiz_list)}\n\n"
-            "Choisis les salons dans les menus déroulants ou utilise les boutons pour gérer les fonctionnalités admin."
+            f"**Salon dédié à l'IA :** {etat_salon_ia}\n"
+            f"**Intelligence Artificielle (Groq) :** {statut_ia}\n\n"
+            "Choisis un onglet dans le menu du haut ou règle tes salons ci-dessous."
         ),
         color=discord.Color.blurple()
     )
 
 
+class ConfigOngletSelect(discord.ui.Select):
+    def __init__(self, current_tab: str):
+        options = [
+            discord.SelectOption(label="📢 Salons & IA", description="Configurer les salons généraux, quiz et l'IA", value="salons", default=(current_tab == "salons")),
+            discord.SelectOption(label="🛒 Boutique", description="Panneau, ajouter, promo ou supprimer des articles", value="boutique", default=(current_tab == "boutique")),
+            discord.SelectOption(label="🌟 Quêtes", description="Ajouter ou supprimer des quêtes", value="quetes", default=(current_tab == "quetes")),
+            discord.SelectOption(label="🧠 Quiz", description="Ajouter, lister ou supprimer des quiz", value="quiz", default=(current_tab == "quiz")),
+            discord.SelectOption(label="💰 Économie & Cartes", description="Donner/retirer/fixer l'or et ajouter des cartes", value="economie", default=(current_tab == "economie")),
+        ]
+        super().__init__(placeholder="📂 Choisis une catégorie à configurer...", min_values=1, max_values=1, options=options, row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        nouvel_onglet = self.values[0]
+        nouvelle_vue = ConfigurationView(self.view.bot_instance, onglet=nouvel_onglet)
+        embed = generer_embed_configuration(self.view.bot_instance, interaction.guild, onglet=nouvel_onglet)
+        await interaction.response.edit_message(embed=embed, view=nouvelle_vue)
+
+
 class SalonBotSelect(discord.ui.ChannelSelect):
     def __init__(self, bot_instance):
         super().__init__(
-            placeholder="📢 Choisis le salon général des messages du bot...",
-            min_values=1,
-            max_values=1,
-            channel_types=[discord.ChannelType.text],
-            row=0
-        )
-        self.bot_instance = bot_instance
-
-    async def callback(self, interaction: discord.Interaction):
-        salon_choisi = self.values[0]
-        self.bot_instance.salons_messages_serveurs[interaction.guild.id] = salon_choisi.id
-        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
-
-        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
-        await interaction.response.edit_message(embed=embed, view=self.view)
-
-
-class SalonQuizSelect(discord.ui.ChannelSelect):
-    def __init__(self, bot_instance):
-        super().__init__(
-            placeholder="🧠 Choisis le salon spécifique dédié aux quiz...",
+            placeholder="📢 Salon général des messages du bot...",
             min_values=1,
             max_values=1,
             channel_types=[discord.ChannelType.text],
@@ -814,66 +1030,206 @@ class SalonQuizSelect(discord.ui.ChannelSelect):
         self.bot_instance = bot_instance
 
     async def callback(self, interaction: discord.Interaction):
-        salon_choisi = self.values[0]
-        self.bot_instance.salons_quiz_serveurs[interaction.guild.id] = salon_choisi.id
-        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
+        self.bot_instance.salons_messages_serveurs[interaction.guild.id] = self.values[0].id
+        self.bot_instance.sauver_config()
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild, onglet="salons")
+        await interaction.response.edit_message(embed=embed, view=self.view)
 
-        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
+
+class SalonQuizSelect(discord.ui.ChannelSelect):
+    def __init__(self, bot_instance):
+        super().__init__(
+            placeholder="🧠 Salon spécifique dédié aux quiz...",
+            min_values=1,
+            max_values=1,
+            channel_types=[discord.ChannelType.text],
+            row=2
+        )
+        self.bot_instance = bot_instance
+
+    async def callback(self, interaction: discord.Interaction):
+        self.bot_instance.salons_quiz_serveurs[interaction.guild.id] = self.values[0].id
+        self.bot_instance.sauver_config()
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild, onglet="salons")
+        await interaction.response.edit_message(embed=embed, view=self.view)
+
+
+class SalonIASelect(discord.ui.ChannelSelect):
+    def __init__(self, bot_instance):
+        super().__init__(
+            placeholder="🤖 Salon dédié à l'IA (optionnel)...",
+            min_values=1,
+            max_values=1,
+            channel_types=[discord.ChannelType.text],
+            row=3
+        )
+        self.bot_instance = bot_instance
+
+    async def callback(self, interaction: discord.Interaction):
+        self.bot_instance.salons_ia_serveurs[interaction.guild.id] = self.values[0].id
+        self.bot_instance.sauver_config()
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild, onglet="salons")
         await interaction.response.edit_message(embed=embed, view=self.view)
 
 
 class ConfigurationView(discord.ui.View):
-    def __init__(self, bot_instance):
-        super().__init__(timeout=180.0)
+    def __init__(self, bot_instance, onglet: str = "salons"):
+        super().__init__(timeout=240.0)
         self.bot_instance = bot_instance
-        self.add_item(SalonBotSelect(bot_instance))
-        self.add_item(SalonQuizSelect(bot_instance))
+        self.onglet = onglet
 
-    @discord.ui.button(label="🔄 Reset Salon Général", style=discord.ButtonStyle.secondary, row=2)
-    async def reset_salon(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.bot_instance.salons_messages_serveurs.pop(interaction.guild.id, None)
-        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
+        self.add_item(ConfigOngletSelect(onglet))
 
-        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
+        if onglet == "salons":
+            self.add_item(SalonBotSelect(bot_instance))
+            self.add_item(SalonQuizSelect(bot_instance))
+            self.add_item(SalonIASelect(bot_instance))
+
+            btn_toggle_ia = discord.ui.Button(label="🤖 Activer / Couper l'IA", style=discord.ButtonStyle.blurple, row=4)
+            btn_toggle_ia.callback = self.toggle_ia
+            self.add_item(btn_toggle_ia)
+
+            btn_reset = discord.ui.Button(label="🔄 Reset Salons", style=discord.ButtonStyle.secondary, row=4)
+            btn_reset.callback = self.reset_salons
+            self.add_item(btn_reset)
+
+        elif onglet == "boutique":
+            b1 = discord.ui.Button(label="🏪 Poster Panneau Boutique", style=discord.ButtonStyle.blurple, row=1)
+            b1.callback = self.poster_panneau_boutique
+            self.add_item(b1)
+
+            b2 = discord.ui.Button(label="➕ Ajouter Article", style=discord.ButtonStyle.green, row=1)
+            b2.callback = self.ajouter_article
+            self.add_item(b2)
+
+            b3 = discord.ui.Button(label="🔥 Promo Article", style=discord.ButtonStyle.secondary, row=2)
+            b3.callback = self.promo_article
+            self.add_item(b3)
+
+            b4 = discord.ui.Button(label="🗑️ Supprimer Article", style=discord.ButtonStyle.red, row=2)
+            b4.callback = self.supprimer_article
+            self.add_item(b4)
+
+        elif onglet == "quetes":
+            b1 = discord.ui.Button(label="➕ Ajouter Quête", style=discord.ButtonStyle.green, row=1)
+            b1.callback = self.ajouter_quete
+            self.add_item(b1)
+
+            b2 = discord.ui.Button(label="🗑️ Supprimer Quête", style=discord.ButtonStyle.red, row=1)
+            b2.callback = self.supprimer_quete
+            self.add_item(b2)
+
+        elif onglet == "quiz":
+            b1 = discord.ui.Button(label="➕ Ajouter Quiz", style=discord.ButtonStyle.green, row=1)
+            b1.callback = self.ajouter_quiz
+            self.add_item(b1)
+
+            b2 = discord.ui.Button(label="📋 Liste complète Quiz", style=discord.ButtonStyle.blurple, row=1)
+            b2.callback = self.lister_quiz
+            self.add_item(b2)
+
+            b3 = discord.ui.Button(label="🗑️ Supprimer Quiz", style=discord.ButtonStyle.red, row=1)
+            b3.callback = self.supprimer_quiz
+            self.add_item(b3)
+
+        elif onglet == "economie":
+            b1 = discord.ui.Button(label="💰 Donner Or", style=discord.ButtonStyle.green, row=1)
+            b1.callback = self.donner_or
+            self.add_item(b1)
+
+            b2 = discord.ui.Button(label="➖ Retirer Or", style=discord.ButtonStyle.red, row=1)
+            b2.callback = self.retirer_or
+            self.add_item(b2)
+
+            b3 = discord.ui.Button(label="⚙️ Fixer Or", style=discord.ButtonStyle.secondary, row=1)
+            b3.callback = self.definir_or
+            self.add_item(b3)
+
+            b4 = discord.ui.Button(label="🃏 Ajouter Carte", style=discord.ButtonStyle.blurple, row=2)
+            b4.callback = self.ajouter_carte
+            self.add_item(b4)
+
+    async def toggle_ia(self, interaction: discord.Interaction):
+        gid = interaction.guild.id
+        etat_actuel = self.bot_instance.ia_active_serveurs.get(gid, True)
+        self.bot_instance.ia_active_serveurs[gid] = not etat_actuel
+        self.bot_instance.sauver_config()
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild, onglet="salons")
         await interaction.response.edit_message(embed=embed, view=self)
 
-    @discord.ui.button(label="🔄 Reset Salon Quiz", style=discord.ButtonStyle.secondary, row=2)
-    async def reset_salon_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.bot_instance.salons_quiz_serveurs.pop(interaction.guild.id, None)
-        sauvegarder_config_serveurs(self.bot_instance.salons_messages_serveurs, self.bot_instance.salons_quiz_serveurs)
-
-        embed = generer_embed_configuration(self.bot_instance, interaction.guild)
+    async def reset_salons(self, interaction: discord.Interaction):
+        gid = interaction.guild.id
+        self.bot_instance.salons_messages_serveurs.pop(gid, None)
+        self.bot_instance.salons_quiz_serveurs.pop(gid, None)
+        self.bot_instance.salons_ia_serveurs.pop(gid, None)
+        self.bot_instance.sauver_config()
+        embed = generer_embed_configuration(self.bot_instance, interaction.guild, onglet="salons")
         await interaction.response.edit_message(embed=embed, view=self)
 
-    @discord.ui.button(label="➕ Article Boutique", style=discord.ButtonStyle.green, row=3)
-    async def btn_ajouter_article(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.guild:
-            return
+    async def poster_panneau_boutique(self, interaction: discord.Interaction):
+        boutique_serveur = self.bot_instance.get_boutique(interaction.guild.id)
+        embed = discord.Embed(
+            title="Bienvenue dans la boutique officielle",
+            description="Ajoute des articles dans ton panier puis valide ta commande pour obtenir des rôles, coffres d'or et objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
+            color=discord.Color.gold()
+        )
+        await interaction.channel.send(embed=embed, view=PanneauBoutiqueView(self.bot_instance))
+        info_vide = "\n⚠️ Ta boutique est vide : ajoute des articles avec **➕ Ajouter Article** !" if not boutique_serveur else ""
+        await interaction.response.send_message(f"✅ Panneau permanent installé dans ce salon !{info_vide}", ephemeral=True)
+
+    async def ajouter_article(self, interaction: discord.Interaction):
         await interaction.response.send_message(
             "🛒 Quel type d'article veux-tu ajouter à la boutique ?",
             view=ConfigTypeArticleView(self.bot_instance, interaction.guild.id),
             ephemeral=True
         )
 
-    @discord.ui.button(label="🌟 Ajouter Quête", style=discord.ButtonStyle.blurple, row=3)
-    async def btn_ajouter_quete(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def promo_article(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ConfigPromoBoutiqueModal(self.bot_instance, interaction.guild.id))
+
+    async def supprimer_article(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ConfigSupprimerArticleModal(self.bot_instance, interaction.guild.id))
+
+    async def ajouter_quete(self, interaction: discord.Interaction):
         await interaction.response.send_modal(ConfigAjouterQueteModal(self.bot_instance))
 
-    @discord.ui.button(label="🧠 Ajouter Quiz", style=discord.ButtonStyle.blurple, row=3)
-    async def btn_ajouter_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def supprimer_quete(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ConfigSupprimerQueteModal(self.bot_instance))
+
+    async def ajouter_quiz(self, interaction: discord.Interaction):
         await interaction.response.send_modal(ConfigAjouterQuizModal(self.bot_instance))
 
-    @discord.ui.button(label="🗑️ Supprimer Quiz", style=discord.ButtonStyle.red, row=4)
-    async def btn_supprimer_quiz(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def lister_quiz(self, interaction: discord.Interaction):
+        if not self.bot_instance.quiz_list:
+            await interaction.response.send_message("📭 Aucun quiz enregistré.", ephemeral=True)
+            return
+        embed = discord.Embed(title=f"🧠 Liste des Quiz ({len(self.bot_instance.quiz_list)})", color=discord.Color.blue())
+        for idx, q in enumerate(self.bot_instance.quiz_list[:25], start=1):
+            embed.add_field(
+                name=f"Quiz #{idx} — 🪙 {q.get('recompense_or', 50)} or",
+                value=f"**Q :** {q['question']}\n**R :** `{q['reponse']}`",
+                inline=False
+            )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    async def supprimer_quiz(self, interaction: discord.Interaction):
         await interaction.response.send_modal(ConfigSupprimerQuizModal(self.bot_instance))
 
-    @discord.ui.button(label="💰 Ajuster Or", style=discord.ButtonStyle.secondary, row=4)
-    async def btn_ajuster_or(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(ConfigGererOrModal(self.bot_instance))
+    async def donner_or(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ConfigGererOrModal(self.bot_instance, "donner"))
+
+    async def retirer_or(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ConfigGererOrModal(self.bot_instance, "retirer"))
+
+    async def definir_or(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ConfigGererOrModal(self.bot_instance, "definir"))
+
+    async def ajouter_carte(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ConfigAjouterCarteModal(self.bot_instance))
 
 
 # ==========================================
-# VUES DE LA BOUTIQUE & PANIER FAÇON AMAZON (2 EMBEDS + RETRAIT D'ARTICLE)
+# VUES DE LA BOUTIQUE & PANIER FAÇON AMAZON
 # ==========================================
 
 def trouver_article_par_nom(boutique_serveur: list, nom_article: str):
@@ -884,12 +1240,10 @@ def trouver_article_par_nom(boutique_serveur: list, nom_article: str):
 
 
 def construire_embeds_boutique_et_panier(bot_instance, guild: discord.Guild, user: discord.Member):
-    """Construit l'embed du catalogue (en haut) et l'embed du panier façon Amazon (en dessous)."""
     boutique_serveur = bot_instance.get_boutique(guild.id)
     panier = bot_instance.get_panier(guild.id, user.id)
     solde_user = bot_instance.user_money.get(user.id, 0)
 
-    # 1. Embed Catalogue
     embed_catalogue = discord.Embed(
         title="🛒 Catalogue de la boutique",
         description=(
@@ -902,7 +1256,7 @@ def construire_embeds_boutique_et_panier(bot_instance, guild: discord.Guild, use
     if not boutique_serveur:
         embed_catalogue.add_field(
             name="Boutique vide",
-            value="Aucun article n'a encore été créé sur ce serveur.\n*(Les admins peuvent en ajouter avec `/ajouter_objet_boutique` ou `/configuration`)*",
+            value="Aucun article n'a encore été créé sur ce serveur.\n*(Les admins peuvent en ajouter via `/configuration`)*",
             inline=False
         )
     else:
@@ -936,19 +1290,14 @@ def construire_embeds_boutique_et_panier(bot_instance, guild: discord.Guild, use
                 inline=False
             )
 
-    # 2. Embed Panier façon Amazon
-    embed_panier = discord.Embed(
-        title=f"🛍️ Ton Panier — {user.display_name}",
-        color=discord.Color.gold()
-    )
+    embed_panier = discord.Embed(title=f"🛍️ Ton Panier — {user.display_name}", color=discord.Color.gold())
 
     total_panier = 0
     total_articles = 0
     lignes_panier = []
 
     for nom_art in list(panier.keys()):
-        art = trouver_article_par_nom(boutique_serveur, nom_art)
-        if not art:
+        if not trouver_article_par_nom(boutique_serveur, nom_art):
             panier.pop(nom_art, None)
 
     for nom_art, qte in panier.items():
@@ -984,23 +1333,16 @@ class RetirerDuPanierSelect(discord.ui.Select):
         self.parent_view = parent_view
 
         panier = self.bot_instance.get_panier(guild_id, user_id)
-        options = []
-        for idx, (nom_art, qte) in enumerate(list(panier.items())[:25]):
-            options.append(
-                discord.SelectOption(
-                    label=f"-1 • {nom_art} (actuellement x{qte})"[:100],
-                    description="Retire 1 exemplaire de cet article de ton panier",
-                    value=str(idx),
-                    emoji="➖"
-                )
+        options = [
+            discord.SelectOption(
+                label=f"-1 • {nom_art} (actuellement x{qte})"[:100],
+                description="Retire 1 exemplaire de cet article de ton panier",
+                value=str(idx),
+                emoji="➖"
             )
-
-        super().__init__(
-            placeholder="Choisis l'article à retirer (-1 exemplaire)...",
-            min_values=1,
-            max_values=1,
-            options=options
-        )
+            for idx, (nom_art, qte) in enumerate(list(panier.items())[:25])
+        ]
+        super().__init__(placeholder="Choisis l'article à retirer (-1 exemplaire)...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
         panier = self.bot_instance.get_panier(self.guild_id, self.user_id)
@@ -1014,7 +1356,7 @@ class RetirerDuPanierSelect(discord.ui.Select):
         nom_art = cles[idx]
         if panier[nom_art] > 1:
             panier[nom_art] -= 1
-            msg_info = f"➖ 1 exemplaire de **{nom_art}** retiré (reste **x{panier[nom_art]}** dans le panier)."
+            msg_info = f"➖ 1 exemplaire de **{nom_art}** retiré (reste **x{panier[nom_art]}**)."
         else:
             panier.pop(nom_art, None)
             msg_info = f"🗑️ **{nom_art}** a été retiré de ton panier."
@@ -1045,40 +1387,18 @@ class AjouterAuPanierSelect(discord.ui.Select):
             prix_final = calculer_prix_final(article, self.bot_instance.boutiques_serveurs)
             promo = article.get("promo_pourcent", 0)
             tag_promo = f" (-{promo}%)" if promo > 0 else ""
-
-            type_rec = article.get("type_recompense", "objet")
-            emoji_map = {
-                "role_illimite": "♾️",
-                "role_limite": "⏳",
-                "or": "💰",
-                "objet": "🎒"
-            }
-            emoji = emoji_map.get(type_rec, "🛒")
-
+            emoji_map = {"role_illimite": "♾️", "role_limite": "⏳", "or": "💰", "objet": "🎒"}
+            emoji = emoji_map.get(article.get("type_recompense", "objet"), "🛒")
             desc_courte = article["description"][:95] + "..." if len(article["description"]) > 95 else article["description"]
             label_option = f"+ Ajouter #{index + 1} • {article['nom']} ({prix_final} or{tag_promo})"
 
-            options.append(
-                discord.SelectOption(
-                    label=label_option[:100],
-                    description=desc_courte,
-                    value=str(index),
-                    emoji=emoji
-                )
-            )
+            options.append(discord.SelectOption(label=label_option[:100], description=desc_courte, value=str(index), emoji=emoji))
 
-        super().__init__(
-            placeholder="➕ Choisis un article à ajouter au panier...",
-            min_values=1,
-            max_values=1,
-            options=options,
-            row=0
-        )
+        super().__init__(placeholder="➕ Choisis un article à ajouter au panier...", min_values=1, max_values=1, options=options, row=0)
 
     async def callback(self, interaction: discord.Interaction):
         index = int(self.values[0])
         boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
-
         if not (0 <= index < len(boutique_serveur)):
             await interaction.response.send_message("❌ Cet article n'est plus disponible.", ephemeral=True)
             return
@@ -1096,18 +1416,16 @@ class BoutiqueEtPanierView(discord.ui.View):
         super().__init__(timeout=180.0)
         self.bot_instance = bot_instance
         self.guild_id = guild_id
-        boutique_serveur = bot_instance.get_boutique(guild_id)
-        if boutique_serveur:
+        if bot_instance.get_boutique(guild_id):
             self.add_item(AjouterAuPanierSelect(bot_instance, guild_id))
 
     @discord.ui.button(label="✅ Valider mon panier", style=discord.ButtonStyle.green, row=1)
     async def btn_valider_panier(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.guild:
             return
-
         panier = self.bot_instance.get_panier(self.guild_id, interaction.user.id)
         if not panier:
-            await interaction.response.send_message("🛍️ Ton panier est vide ! Ajoute d'abord un article.", ephemeral=True)
+            await interaction.response.send_message("🛍️ Ton panier est vide !", ephemeral=True)
             return
 
         boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
@@ -1117,21 +1435,19 @@ class BoutiqueEtPanierView(discord.ui.View):
         for nom_art, qte in panier.items():
             art = trouver_article_par_nom(boutique_serveur, nom_art)
             if art and qte > 0:
-                prix_unit = calculer_prix_final(art, self.bot_instance.boutiques_serveurs)
-                total_a_payer += prix_unit * qte
+                total_a_payer += calculer_prix_final(art, self.bot_instance.boutiques_serveurs) * qte
                 items_a_livrer.append((art, qte))
 
         if not items_a_livrer:
             panier.clear()
-            await interaction.response.send_message("❌ Les articles de ton panier ne sont plus disponibles.", ephemeral=True)
+            await interaction.response.send_message("❌ Articles indisponibles.", ephemeral=True)
             return
 
         user_id = interaction.user.id
         solde_actuel = self.bot_instance.user_money.get(user_id, 0)
-
         if solde_actuel < total_a_payer:
             await interaction.response.send_message(
-                f"❌ Solde insuffisant ! Ton panier coûte **🪙 {total_a_payer} pièces d'or**, mais tu as **🪙 {solde_actuel} pièces d'or**.",
+                f"❌ Solde insuffisant ! Total : **🪙 {total_a_payer} or** (tu as **🪙 {solde_actuel} or**).",
                 ephemeral=True
             )
             return
@@ -1141,36 +1457,31 @@ class BoutiqueEtPanierView(discord.ui.View):
 
         for art, qte in items_a_livrer:
             type_rec = art.get("type_recompense", "objet")
-
             if type_rec in ["role_illimite", "role_limite"] and art.get("role_id"):
                 role = interaction.guild.get_role(art["role_id"])
                 if role:
                     try:
-                        await interaction.user.add_roles(role, reason=f"Achat panier boutique : {art['nom']}")
+                        await interaction.user.add_roles(role, reason=f"Achat panier : {art['nom']}")
                         if type_rec == "role_limite" and art.get("duree_totale_minutes"):
                             minutes = art["duree_totale_minutes"]
                             affichage = art.get("duree_affichage", f"{minutes} min")
-                            expiration = datetime.now() + timedelta(minutes=minutes)
                             self.bot_instance.roles_temporaires.append({
                                 "guild_id": interaction.guild.id,
                                 "user_id": user_id,
                                 "role_id": role.id,
-                                "expiration": expiration
+                                "expiration": datetime.now() + timedelta(minutes=minutes)
                             })
                             details_livraison.append(f"⏳ Rôle **{role.name}** ({affichage})")
                         else:
                             details_livraison.append(f"♾️ Rôle **{role.name}** (illimité)")
                     except discord.Forbidden:
-                        details_livraison.append(f"⚠️ Impossible de donner **{role.name}** (permissions)")
-
+                        details_livraison.append(f"⚠️ Impossible de donner **{role.name}**")
             elif type_rec == "or":
                 gain_bonus = art.get("bonus_or", 0) * qte
                 self.bot_instance.user_money[user_id] += gain_bonus
                 details_livraison.append(f"💰 +{gain_bonus} or bonus ({art['nom']} x{qte})")
 
-            if user_id not in self.bot_instance.user_inventories:
-                self.bot_instance.user_inventories[user_id] = []
-
+            self.bot_instance.user_inventories.setdefault(user_id, [])
             for _ in range(qte):
                 self.bot_instance.user_inventories[user_id].append({
                     "nom": art["nom"],
@@ -1185,13 +1496,9 @@ class BoutiqueEtPanierView(discord.ui.View):
         sauvegarder_donnees_globales(self.bot_instance)
 
         embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
-        resume_txt = "\n".join(f"• {d}" for d in details_livraison) if details_livraison else "• Articles ajoutés à l'inventaire"
-
+        resume_txt = "\n".join(f"• {d}" for d in details_livraison) if details_livraison else "• Articles ajoutés"
         await interaction.response.edit_message(embeds=embeds, view=self)
-        await interaction.followup.send(
-            f"🎉 **Commande validée !** Tu as payé **🪙 {total_a_payer} pièces d'or**.\n{resume_txt}",
-            ephemeral=True
-        )
+        await interaction.followup.send(f"🎉 **Commande validée !** (**🪙 {total_a_payer} or**)\n{resume_txt}", ephemeral=True)
 
     @discord.ui.button(label="➖ Retirer un article", style=discord.ButtonStyle.secondary, row=1)
     async def btn_retirer_article(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1201,26 +1508,14 @@ class BoutiqueEtPanierView(discord.ui.View):
         if not panier:
             await interaction.response.send_message("🛍️ Ton panier est déjà vide.", ephemeral=True)
             return
-
-        view_retrait = RetirerDuPanierView(
-            self.bot_instance,
-            self.guild_id,
-            interaction.user.id,
-            interaction.message,
-            self
-        )
-        await interaction.response.send_message(
-            "➖ Sélectionne l'article dont tu veux retirer **1 exemplaire** :",
-            view=view_retrait,
-            ephemeral=True
-        )
+        view_retrait = RetirerDuPanierView(self.bot_instance, self.guild_id, interaction.user.id, interaction.message, self)
+        await interaction.response.send_message("➖ Sélectionne l'article à retirer (**-1 exemplaire**) :", view=view_retrait, ephemeral=True)
 
     @discord.ui.button(label="🗑️ Vider le panier", style=discord.ButtonStyle.red, row=1)
     async def btn_vider_panier(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.guild:
             return
-        panier = self.bot_instance.get_panier(self.guild_id, interaction.user.id)
-        panier.clear()
+        self.bot_instance.get_panier(self.guild_id, interaction.user.id).clear()
         embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
         await interaction.response.edit_message(embeds=embeds, view=self)
 
@@ -1233,12 +1528,128 @@ class PanneauBoutiqueView(discord.ui.View):
     @discord.ui.button(label="🛒 Ouvrir la Boutique", style=discord.ButtonStyle.blurple, custom_id="persistent_open_boutique")
     async def open_boutique(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.guild:
-            await interaction.response.send_message("❌ La boutique s'utilise uniquement sur un serveur.", ephemeral=True)
+            await interaction.response.send_message("❌ Utilise la boutique sur un serveur.", ephemeral=True)
+            return
+        embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
+        await interaction.response.send_message(embeds=embeds, view=BoutiqueEtPanierView(self.bot_instance, interaction.guild.id), ephemeral=True)
+
+
+# ==========================================
+# BOUTONS JOUEURS INTÉGRÉS À /solde (WORK, CASINO, CARTES, INVENTAIRE, TOP OR)
+# ==========================================
+
+class PileOuFaceModal(discord.ui.Modal, title="🪙 Parier au Pile ou Face"):
+    choix = discord.ui.TextInput(label="Ton choix ('Pile' ou 'Face')", placeholder="Pile", max_length=10)
+    mise = discord.ui.TextInput(label="Mise en pièces d'or", placeholder="Ex: 20", max_length=10)
+
+    def __init__(self, bot_instance):
+        super().__init__()
+        self.bot_instance = bot_instance
+
+    async def on_submit(self, interaction: discord.Interaction):
+        c_clean = self.choix.value.strip().capitalize()
+        if c_clean not in ["Pile", "Face"]:
+            await interaction.response.send_message("❌ Écris `Pile` ou `Face`.", ephemeral=True)
+            return
+        try:
+            m_val = int(self.mise.value.strip())
+        except ValueError:
+            await interaction.response.send_message("❌ Mise invalide.", ephemeral=True)
             return
 
-        embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
-        view = BoutiqueEtPanierView(self.bot_instance, interaction.guild.id)
-        await interaction.response.send_message(embeds=embeds, view=view, ephemeral=True)
+        uid = interaction.user.id
+        solde_actuel = self.bot_instance.user_money.get(uid, 0)
+        if m_val <= 0 or solde_actuel < m_val:
+            await interaction.response.send_message("❌ Mise invalide ou solde insuffisant.", ephemeral=True)
+            return
+
+        res = random.choice(["Pile", "Face"])
+        if c_clean == res:
+            self.bot_instance.user_money[uid] += m_val
+            embed = discord.Embed(title="🎉 Gagné !", description=f"C'était **{res}** ! Tu gagnes **+{m_val} pièces d'or**.", color=discord.Color.green())
+        else:
+            self.bot_instance.user_money[uid] -= m_val
+            embed = discord.Embed(title="😢 Perdu...", description=f"C'était **{res}**... Tu perds **-{m_val} pièces d'or**.", color=discord.Color.red())
+
+        sauvegarder_donnees_globales(self.bot_instance)
+        await interaction.response.send_message(embed=embed)
+
+
+class SoldeActionsView(discord.ui.View):
+    def __init__(self, bot_instance):
+        super().__init__(timeout=180.0)
+        self.bot_instance = bot_instance
+
+    @discord.ui.button(label="💼 Travailler (6h)", style=discord.ButtonStyle.green, row=0)
+    async def btn_work(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        maintenant = datetime.now()
+        if uid in self.bot_instance.dernier_work and maintenant < self.bot_instance.dernier_work[uid] + timedelta(hours=6):
+            restant = (self.bot_instance.dernier_work[uid] + timedelta(hours=6)) - maintenant
+            h, m = int(restant.total_seconds() // 3600), int((restant.total_seconds() % 3600) // 60)
+            await interaction.response.send_message(f"⏳ Tu es fatigué. Reviens dans **{h}h et {m}min**.", ephemeral=True)
+            return
+
+        self.bot_instance.dernier_work[uid] = maintenant
+        gain = random.randint(5, 25)
+        self.bot_instance.user_money[uid] = self.bot_instance.user_money.get(uid, 0) + gain
+        sauvegarder_donnees_globales(self.bot_instance)
+        await interaction.response.send_message(f"💼 Travail accompli ! Tu as gagné **{gain} pièces d'or** !", ephemeral=True)
+
+    @discord.ui.button(label="🪙 Pile ou Face", style=discord.ButtonStyle.blurple, row=0)
+    async def btn_pof(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(PileOuFaceModal(self.bot_instance))
+
+    @discord.ui.button(label="🎴 Tirer Carte (24h)", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_tirer_carte(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.bot_instance.cartes_list:
+            await interaction.response.send_message("❌ Aucune carte disponible.", ephemeral=True)
+            return
+        uid = interaction.user.id
+        maintenant = datetime.now()
+        if uid in self.bot_instance.dernier_tirage:
+            prochain = self.bot_instance.dernier_tirage[uid] + timedelta(hours=24)
+            if maintenant < prochain:
+                restant = prochain - maintenant
+                h, m = int(restant.total_seconds() // 3600), int((restant.total_seconds() % 3600) // 60)
+                await interaction.response.send_message(f"⏳ Prochain tirage dans **{h}h et {m}min**.", ephemeral=True)
+                return
+
+        self.bot_instance.dernier_tirage[uid] = maintenant
+        carte = random.choice(self.bot_instance.cartes_list)
+        self.bot_instance.user_inventories.setdefault(uid, []).append(carte)
+        sauvegarder_donnees_globales(self.bot_instance)
+
+        embed = discord.Embed(title=f"🎴 Tirage de {interaction.user.name} : {carte['nom']}", description=f"**Rareté :** {carte['rarete']}\n{carte['description']}", color=discord.Color.gold())
+        embed.set_image(url=carte["image"])
+        await interaction.response.send_message(embed=embed)
+
+    @discord.ui.button(label="🎒 Inventaire", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_inventaire(self, interaction: discord.Interaction, button: discord.ui.Button):
+        user_inv = self.bot_instance.user_inventories.get(interaction.user.id, [])
+        if not user_inv:
+            await interaction.response.send_message("❌ Ton inventaire est vide.", ephemeral=True)
+            return
+        embed = discord.Embed(title=f"🎒 Inventaire de {interaction.user.name}", color=discord.Color.blurple())
+        for idx, c in enumerate(user_inv[:25], start=1):
+            embed.add_field(name=f"#{idx} - {c['nom']} ({c['rarete']})", value=c['description'], inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="🏆 Classement Or", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_top_or(self, interaction: discord.Interaction, button: discord.ui.Button):
+        joueurs = {uid: m for uid, m in self.bot_instance.user_money.items() if m > 0}
+        if not joueurs:
+            await interaction.response.send_message("📉 Personne n'a encore d'or.", ephemeral=True)
+            return
+        classement = sorted(joueurs.items(), key=lambda x: x[1], reverse=True)[:10]
+        embed = discord.Embed(title="🏆 Classement des Plus Riches", color=discord.Color.gold())
+        medailles = ["🥇", "🥈", "🥉"]
+        for rang, (uid, montant) in enumerate(classement, start=1):
+            membre = interaction.guild.get_member(uid) if interaction.guild else None
+            nom_aff = membre.display_name if membre else f"Utilisateur ({uid})"
+            icone = medailles[rang - 1] if rang <= 3 else f"**#{rang}**"
+            embed.add_field(name=f"{icone} — {nom_aff}", value=f"🪙 **{montant} pièces d'or**", inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 # CRÉATION DE L'OBJET BOT EN PREMIER
@@ -1251,7 +1662,6 @@ async def on_ready():
 
 
 def get_bot_message_channel(guild, fallback_channel=None):
-    """Récupère le salon configuré via /configuration, ou un salon de secours."""
     salon_id = bot.salons_messages_serveurs.get(guild.id)
     if salon_id:
         channel = guild.get_channel(salon_id)
@@ -1268,7 +1678,6 @@ def get_bot_message_channel(guild, fallback_channel=None):
 
 
 def get_quiz_channel(guild, fallback_channel):
-    """Récupère le salon dédié aux quiz configuré par les admins, sinon le salon courant."""
     salon_quiz_id = bot.salons_quiz_serveurs.get(guild.id)
     if salon_quiz_id:
         channel = guild.get_channel(salon_quiz_id)
@@ -1278,24 +1687,43 @@ def get_quiz_channel(guild, fallback_channel):
 
 
 # ==========================================
-# 0. COMMANDE /configuration PAR SERVEUR
+# RÉPONSE INTELLIGENTE IA GROQ
 # ==========================================
 
-@bot.tree.command(name="configuration", description="[Admin] Panneau de configuration complet du bot sur ce serveur.")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def configuration(interaction: discord.Interaction):
-    if not interaction.guild:
-        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+async def generer_reponse_ia(message: discord.Message):
+    if not bot.groq_client:
+        await message.reply("⚠️ L'IA n'est pas encore activée (ajoute `GROQ_API_KEY` dans ton fichier `.env`).")
         return
 
-    embed = generer_embed_configuration(bot, interaction.guild)
-    view = ConfigurationView(bot)
-    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    contenu_propre = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
+    if not contenu_propre:
+        contenu_propre = "Salut ! Présente-toi brièvement et explique ce que tu sais faire sur ce serveur."
+
+    system_prompt = (
+        "Tu es marcobot, l'assistant intelligent et sympa d'un serveur Discord. "
+        "Réponds en français de façon claire, directe, utile et amicale (pas trop long pour Discord, max 1500 caractères). "
+        "Tu sais que les commandes du serveur sont /quetes_journalieres, /quiz, /solde et /configuration (pour les admins)."
+    )
+
+    try:
+        async with message.channel.typing():
+            completion = await bot.groq_client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": contenu_propre}
+                ],
+                max_tokens=600,
+                temperature=0.7
+            )
+            reponse = completion.choices[0].message.content.strip()
+            await message.reply(reponse[:1950])
+    except Exception as e:
+        await message.reply(f"❌ Erreur IA : `{e}`")
 
 
 # ==========================================
-# 0A. ÉCOUTEUR DE MESSAGES (DÉTECTION QUIZ + QUÊTE CHAT)
+# ÉCOUTEUR DE MESSAGES (QUIZ + QUÊTE CHAT + IA)
 # ==========================================
 @bot.event
 async def on_message(message):
@@ -1334,10 +1762,8 @@ async def on_message(message):
     for quete in bot.quetes_list:
         if quete.get("type") == "chat":
             cle_suivi = (user_id, quete["id"])
-
             if cle_suivi not in bot.quetes_acceptees:
                 continue
-
             if est_quete_validee(bot, user_id, quete):
                 bot.quetes_acceptees.discard(cle_suivi)
                 continue
@@ -1365,27 +1791,37 @@ async def on_message(message):
                     bot.verrou_quetes.discard(cle_suivi)
             break
 
+    # 3. Réponse IA si activée sur le serveur et @mentionné (ou réponse directe au bot, ou salon IA dédié)
+    if bot.ia_active_serveurs.get(message.guild.id, True):
+        salon_ia_id = bot.salons_ia_serveurs.get(message.guild.id)
+        est_mentionne = bot.user in message.mentions
+        est_reponse_au_bot = (
+            message.reference is not None
+            and isinstance(message.reference.resolved, discord.Message)
+            and message.reference.resolved.author.id == bot.user.id
+        )
+        dans_salon_ia = (salon_ia_id is not None and channel_id == salon_ia_id)
+
+        if dans_salon_ia or est_mentionne or est_reponse_au_bot:
+            await generer_reponse_ia(message)
+
     await bot.process_commands(message)
 
 
 # ==========================================
-# 0B. ÉCOUTEUR VOCAL (QUÊTE VOCAL)
+# ÉCOUTEUR VOCAL (QUÊTE VOCAL)
 # ==========================================
 @bot.event
 async def on_voice_state_update(member, before, after):
     if member.bot:
         return
-
     if before.channel is None and after.channel is not None:
         user_id = member.id
-
         for quete in bot.quetes_list:
             if quete.get("type") == "vocal":
                 cle_suivi = (user_id, quete["id"])
-
                 if cle_suivi not in bot.quetes_acceptees:
                     continue
-
                 if est_quete_validee(bot, user_id, quete):
                     bot.quetes_acceptees.discard(cle_suivi)
                     continue
@@ -1410,33 +1846,33 @@ async def on_voice_state_update(member, before, after):
 
 
 # ==========================================
-# 1. GESTION DES QUÊTES (SÉLECTIONNEUR + ACCEPTATION OBLIGATOIRE)
+# LES 4 UNIQUES COMMANDES SLASH DU BOT
 # ==========================================
 
+# 1. /configuration (TOUT-EN-UN ADMIN)
+@bot.tree.command(name="configuration", description="[Admin] Panneau centralisé pour tout configurer (Salons, IA, Boutique, Quêtes, Quiz, Or, Cartes).")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def configuration(interaction: discord.Interaction):
+    if not interaction.guild:
+        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
+        return
+    embed = generer_embed_configuration(bot, interaction.guild, onglet="salons")
+    view = ConfigurationView(bot, onglet="salons")
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+# 2. /quetes_journalieres
 class QueteSelect(discord.ui.Select):
     def __init__(self, bot_instance):
         self.bot_instance = bot_instance
         options = []
-
         for index, quete in enumerate(self.bot_instance.quetes_list[:25]):
             type_q = quete.get("type", "chat").upper()
             emoji = "🎙️" if type_q == "VOCAL" else "💬"
             desc = f"{quete['description']} (+{quete['recompense_or']} or • {type_q})"
-            options.append(
-                discord.SelectOption(
-                    label=quete["titre"][:100],
-                    description=desc[:100],
-                    value=str(index),
-                    emoji=emoji
-                )
-            )
-
-        super().__init__(
-            placeholder="Choisis une quête à accepter...",
-            min_values=1,
-            max_values=1,
-            options=options
-        )
+            options.append(discord.SelectOption(label=quete["titre"][:100], description=desc[:100], value=str(index), emoji=emoji))
+        super().__init__(placeholder="Choisis une quête à accepter...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
         index = int(self.values[0])
@@ -1449,26 +1885,15 @@ class QueteSelect(discord.ui.Select):
         cle_suivi = (user_id, quete["id"])
 
         if est_quete_validee(self.bot_instance, user_id, quete):
-            await interaction.response.send_message(
-                f"✅ Tu as déjà accompli la quête **{quete['titre']}** ! Reviens plus tard ou choisis une autre quête.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(f"✅ Tu as déjà accompli **{quete['titre']}** !", ephemeral=True)
             return
-
         if cle_suivi in self.bot_instance.quetes_acceptees:
-            await interaction.response.send_message(
-                f"⏳ Tu as déjà accepté la quête **{quete['titre']}** ! Accomplis l'objectif maintenant.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(f"⏳ Tu as déjà accepté **{quete['titre']}** !", ephemeral=True)
             return
 
         self.bot_instance.quetes_acceptees.add(cle_suivi)
         self.bot_instance.progression_messages[cle_suivi] = 0
-
-        await interaction.response.send_message(
-            f"✅ Quête acceptée : **{quete['titre']}** !\n**Objectif :** {quete['description']}",
-            ephemeral=True
-        )
+        await interaction.response.send_message(f"✅ Quête acceptée : **{quete['titre']}** !\n**Objectif :** {quete['description']}", ephemeral=True)
 
 
 class DynamicQueteView(discord.ui.View):
@@ -1486,7 +1911,6 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
         description="Sélectionne une quête dans le menu déroulant ci-dessous pour **l'accepter** avant de l'accomplir !",
         color=discord.Color.gold()
     )
-
     content_text = f"{role_a_mentionner.mention} 📢 **Nouvelles quêtes disponibles !**" if role_a_mentionner else None
     allowed = discord.AllowedMentions(roles=True, everyone=True)
 
@@ -1500,187 +1924,24 @@ async def quetes_journalieres(interaction: discord.Interaction, role_a_mentionne
                 value=f"**Objectif :** {q['description']}\n**Récompense :** {q['recompense_or']} pièces d'or\n**Type :** {q.get('type', 'chat').upper()}",
                 inline=False
             )
-
-        view = DynamicQueteView(bot)
-        await interaction.response.send_message(content=content_text, embed=embed, view=view, allowed_mentions=allowed)
+        await interaction.response.send_message(content=content_text, embed=embed, view=DynamicQueteView(bot), allowed_mentions=allowed)
 
 
-@bot.tree.command(name="ajouter_quete", description="[Admin] Ajouter une quête (chat ou vocal).")
-@app_commands.describe(
-    titre="Titre",
-    description="Description",
-    recompense_or="Pièces d'or",
-    type_quete="Choisis entre 'chat' ou 'vocal'",
-    objectif_messages="Nombre de messages requis (si quête chat, défaut: 5)",
-    renouvelable_24h="True = renouvelable toutes les 24h, False = 1 seule fois par membre",
-    role_a_mentionner="Rôle à mentionner"
-)
-@app_commands.choices(type_quete=[
-    app_commands.Choice(name="Chat (messages)", value="chat"),
-    app_commands.Choice(name="Vocal (rejoindre un salon)", value="vocal")
-])
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def ajouter_quete(
-    interaction: discord.Interaction,
-    titre: str,
-    description: str,
-    recompense_or: int,
-    type_quete: str = "chat",
-    objectif_messages: int = 5,
-    renouvelable_24h: bool = True,
-    role_a_mentionner: discord.Role = None
-):
-    bot.quetes_list.append({
-        "id": str(uuid.uuid4())[:8],
-        "titre": titre,
-        "description": description,
-        "recompense_or": recompense_or,
-        "objectif_messages": max(1, objectif_messages),
-        "cooldown_heures": 24 if renouvelable_24h else 0,
-        "role_mention": role_a_mentionner.id if role_a_mentionner else None,
-        "type": type_quete
-    })
-    sauvegarder_donnees_globales(bot)
-
-    mode = "renouvelable toutes les 24h" if renouvelable_24h else "unique (1 seule fois par membre)"
-    await interaction.response.send_message(f"✅ Quête **{titre}** ({type_quete}, {mode}) ajoutée avec succès !", ephemeral=True)
-
-
-@bot.tree.command(name="supprimer_quete", description="[Admin] Supprimer une quête.")
-@app_commands.describe(numero="Numéro de la quête")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def supprimer_quete(interaction: discord.Interaction, numero: int):
-    index = numero - 1
-    if 0 <= index < len(bot.quetes_list):
-        quete_supprimee = bot.quetes_list.pop(index)
-        sauvegarder_donnees_globales(bot)
-        await interaction.response.send_message(f"🗑️ Quête **#{numero} - {quete_supprimee['titre']}** supprimée !", ephemeral=True)
-    else:
-        await interaction.response.send_message("❌ Numéro invalide.", ephemeral=True)
-
-
-# ==========================================
-# 2. GESTION DES QUIZ (DÉTECTION DANS LE SALON CONFIGURÉ + LISTE + SUPPRESSION)
-# ==========================================
-
-@bot.tree.command(name="ajouter_quiz", description="[Admin] Ajouter une question de quiz avec sa réponse attendue et sa récompense.")
-@app_commands.describe(
-    question="La question posée aux membres",
-    bonne_reponse="La réponse exacte attendue dans le chat",
-    recompense_or="Somme de pièces d'or gagnée par le premier membre qui trouve"
-)
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def ajouter_quiz(
-    interaction: discord.Interaction,
-    question: str,
-    bonne_reponse: str,
-    recompense_or: int
-):
-    q_clean = question.strip()
-    rep_clean = bonne_reponse.strip()
-
-    if not q_clean or not rep_clean:
-        await interaction.response.send_message("❌ La question et la bonne réponse ne peuvent pas être vides.", ephemeral=True)
-        return
-
-    if recompense_or <= 0:
-        await interaction.response.send_message("❌ La récompense en pièces d'or doit être supérieure à 0.", ephemeral=True)
-        return
-
-    bot.quiz_list.append({
-        "question": q_clean,
-        "reponse": rep_clean,
-        "recompense_or": recompense_or
-    })
-    sauvegarder_donnees_globales(bot)
-
-    await interaction.response.send_message(
-        f"✅ Quiz ajouté avec succès (Numéro **#{len(bot.quiz_list)}**) !\n"
-        f"**Question :** {q_clean}\n"
-        f"**Réponse attendue :** `{rep_clean}`\n"
-        f"**Récompense :** 🪙 **{recompense_or} pièces d'or**",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="liste_quiz", description="[Admin] Afficher la liste des quiz enregistrés avec leurs numéros.")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def liste_quiz(interaction: discord.Interaction):
-    if not bot.quiz_list:
-        await interaction.response.send_message(
-            "📭 Aucun quiz n'est enregistré pour le moment. Utilise `/ajouter_quiz` ou `/configuration` pour en créer !",
-            ephemeral=True
-        )
-        return
-
-    embed = discord.Embed(
-        title=f"🧠 Liste des Quiz enregistrés ({len(bot.quiz_list)})",
-        description="Utilise `/quiz numero:<n°>` pour en lancer un précis, ou `/supprimer_quiz numero:<n°>` pour en retirer un.",
-        color=discord.Color.blue()
-    )
-
-    for idx, q in enumerate(bot.quiz_list[:25], start=1):
-        recompense = q.get("recompense_or", 50)
-        embed.add_field(
-            name=f"Quiz #{idx} — 🪙 {recompense} pièces d'or",
-            value=f"**Question :** {q['question']}\n**Réponse attendue :** `{q['reponse']}`",
-            inline=False
-        )
-
-    if len(bot.quiz_list) > 25:
-        embed.set_footer(text=f"Affichage des 25 premiers quiz sur {len(bot.quiz_list)}.")
-
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-@bot.tree.command(name="supprimer_quiz", description="[Admin] Supprimer un quiz enregistré par son numéro.")
-@app_commands.describe(numero="Numéro du quiz à supprimer (voir /liste_quiz)")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def supprimer_quiz(interaction: discord.Interaction, numero: int):
-    index = numero - 1
-    if 0 <= index < len(bot.quiz_list):
-        quiz_supprime = bot.quiz_list.pop(index)
-        sauvegarder_donnees_globales(bot)
-        await interaction.response.send_message(
-            f"🗑️ Quiz **#{numero}** supprimé avec succès : **{quiz_supprime['question']}**",
-            ephemeral=True
-        )
-    else:
-        await interaction.response.send_message(
-            f"❌ Numéro de quiz invalide (choisis un numéro entre **1** et **{len(bot.quiz_list)}**).",
-            ephemeral=True
-        )
-
-
+# 3. /quiz
 @bot.tree.command(name="quiz", description="Lancer un quiz dans le salon dédié (le premier qui écrit la bonne réponse gagne l'or).")
-@app_commands.describe(
-    numero="Numéro précis d'un quiz (laisser vide pour un quiz aléatoire)",
-    role_a_mentionner="Rôle optionnel à mentionner"
-)
+@app_commands.describe(numero="Numéro précis d'un quiz (laisser vide pour un quiz aléatoire)", role_a_mentionner="Rôle optionnel à mentionner")
 async def quiz(interaction: discord.Interaction, numero: int = None, role_a_mentionner: discord.Role = None):
     if not interaction.guild:
         await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
         return
-
     if not bot.quiz_list:
-        await interaction.response.send_message(
-            "❌ Aucun quiz disponible. Ajoute-en un avec `/ajouter_quiz` ou `/configuration` !",
-            ephemeral=True
-        )
+        await interaction.response.send_message("❌ Aucun quiz disponible. Ajoute-en via `/configuration` !", ephemeral=True)
         return
 
     if numero is not None:
         index = numero - 1
         if not (0 <= index < len(bot.quiz_list)):
-            await interaction.response.send_message(
-                f"❌ Numéro de quiz invalide (choisis entre **1** et **{len(bot.quiz_list)}**).",
-                ephemeral=True
-            )
+            await interaction.response.send_message(f"❌ Numéro invalide (entre **1** et **{len(bot.quiz_list)}**).", ephemeral=True)
             return
         q_data = bot.quiz_list[index]
     else:
@@ -1710,428 +1971,22 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
 
     if salon_cible.id != interaction.channel.id:
         await salon_cible.send(content=content_text, embed=embed, allowed_mentions=allowed)
-        await interaction.response.send_message(
-            f"✅ Le quiz a été lancé dans le salon configuré {salon_cible.mention} !",
-            ephemeral=True
-        )
+        await interaction.response.send_message(f"✅ Le quiz a été lancé dans {salon_cible.mention} !", ephemeral=True)
     else:
         await interaction.response.send_message(content=content_text, embed=embed, allowed_mentions=allowed)
 
 
-# ==========================================
-# 3. CARTES POKÉMON & TIRAGE 24H
-# ==========================================
-
-@bot.tree.command(name="ajouter_carte", description="[Admin] Ajouter une carte.")
-@app_commands.describe(nom="Nom", rarete="Rarete", description="Description", lien_image="Lien image")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def ajouter_carte(interaction: discord.Interaction, nom: str, rarete: str, description: str, lien_image: str):
-    bot.cartes_list.append({"nom": nom, "rarete": rarete.capitalize(), "description": description, "image": lien_image})
-    sauvegarder_donnees_globales(bot)
-    await interaction.response.send_message(f"🃏 Carte **{nom}** ajoutée !", ephemeral=True)
-
-
-@bot.tree.command(name="tirer_carte", description="Tirer ta carte quotidienne (24h).")
-async def tirer_carte(interaction: discord.Interaction):
-    if not bot.cartes_list:
-        await interaction.response.send_message("❌ Aucune carte.", ephemeral=True)
-        return
-
-    user_id = interaction.user.id
-    maintenant = datetime.now()
-
-    if user_id in bot.dernier_tirage:
-        prochain = bot.dernier_tirage[user_id] + timedelta(hours=24)
-        if maintenant < prochain:
-            restant = prochain - maintenant
-            h, m = int(restant.total_seconds() // 3600), int((restant.total_seconds() % 3600) // 60)
-            await interaction.response.send_message(f"⏳ Prochain tirage dans **{h}h et {m}min**.", ephemeral=True)
-            return
-
-    bot.dernier_tirage[user_id] = maintenant
-    if user_id not in bot.user_inventories:
-        bot.user_inventories[user_id] = []
-
-    carte = random.choice(bot.cartes_list)
-    bot.user_inventories[user_id].append(carte)
-    sauvegarder_donnees_globales(bot)
-
-    embed = discord.Embed(title=f"🎴 Tirage de {interaction.user.name} : {carte['nom']}", description=f"**Rareté :** {carte['rarete']}\n{carte['description']}", color=discord.Color.gold())
-    embed.set_image(url=carte["image"])
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="inventaire", description="Voir ton inventaire.")
-async def inventaire(interaction: discord.Interaction):
-    user_inv = bot.user_inventories.get(interaction.user.id, [])
-    if not user_inv:
-        await interaction.response.send_message("❌ Inventaire vide.", ephemeral=True)
-        return
-    embed = discord.Embed(title=f"🎒 Inventaire de {interaction.user.name}", color=discord.Color.blurple())
-    for idx, c in enumerate(user_inv, start=1):
-        embed.add_field(name=f"#{idx} - {c['nom']} ({c['rarete']})", value=c['description'], inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-# ==========================================
-# 4. ÉCONOMIE & GESTION ADMIN DE L'OR
-# ==========================================
-
-@bot.tree.command(name="solde", description="Voir ton solde ou celui d'un membre.")
+# 4. /solde
+@bot.tree.command(name="solde", description="Voir ton solde, travailler, jouer, tirer une carte ou voir ton inventaire.")
 async def solde(interaction: discord.Interaction, membre: discord.Member = None):
     cible = membre or interaction.user
     or_actuel = bot.user_money.get(cible.id, 0)
-    embed = discord.Embed(title=f"💰 Portefeuille de {cible.name}", description=f"**{or_actuel} pièces d'or**", color=discord.Color.gold())
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="top_or", description="Afficher le classement des membres les plus riches du serveur.")
-async def top_or(interaction: discord.Interaction):
-    joueurs_avec_or = {uid: montant for uid, montant in bot.user_money.items() if montant > 0}
-    if not joueurs_avec_or:
-        await interaction.response.send_message("📉 Personne n'a encore de pièces d'or sur le serveur !", ephemeral=True)
-        return
-
-    classement = sorted(joueurs_avec_or.items(), key=lambda x: x[1], reverse=True)[:10]
     embed = discord.Embed(
-        title="🏆 Classement des Plus Riches du Serveur",
-        description="Voici les membres possédant le plus de pièces d'or :",
+        title=f"💰 Portefeuille de {cible.display_name}",
+        description=f"**{or_actuel} pièces d'or**\n\nUtilise les boutons ci-dessous pour travailler, parier, tirer ta carte quotidienne ou ouvrir ton inventaire :",
         color=discord.Color.gold()
     )
-    medailles = ["🥇", "🥈", "🥉"]
-
-    for rang, (user_id, montant) in enumerate(classement, start=1):
-        membre = interaction.guild.get_member(user_id) if interaction.guild else None
-        nom_affiche = membre.display_name if membre else f"Utilisateur ({user_id})"
-        icone = medailles[rang - 1] if rang <= 3 else f"**#{rang}**"
-        embed.add_field(name=f"{icone} — {nom_affiche}", value=f"🪙 **{montant} pièces d'or**", inline=False)
-
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="donner_or", description="[Admin] Ajouter des pièces d'or à un membre.")
-@app_commands.describe(membre="Membre qui reçoit l'or", montant="Nombre de pièces d'or à ajouter")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def donner_or(interaction: discord.Interaction, membre: discord.Member, montant: int):
-    if montant <= 0:
-        await interaction.response.send_message("❌ Le montant doit être supérieur à 0.", ephemeral=True)
-        return
-
-    bot.user_money[membre.id] = bot.user_money.get(membre.id, 0) + montant
-    sauvegarder_donnees_globales(bot)
-    nouveau_solde = bot.user_money[membre.id]
-    await interaction.response.send_message(
-        f"✅ **{montant} pièces d'or** ont été ajoutées à {membre.mention} (Nouveau solde : **{nouveau_solde} pièces d'or**).",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="retirer_or", description="[Admin] Retirer des pièces d'or à un membre.")
-@app_commands.describe(membre="Membre à qui retirer l'or", montant="Nombre de pièces d'or à retirer")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def retirer_or(interaction: discord.Interaction, membre: discord.Member, montant: int):
-    if montant <= 0:
-        await interaction.response.send_message("❌ Le montant doit être supérieur à 0.", ephemeral=True)
-        return
-
-    solde_actuel = bot.user_money.get(membre.id, 0)
-    nouveau_solde = max(0, solde_actuel - montant)
-    bot.user_money[membre.id] = nouveau_solde
-    sauvegarder_donnees_globales(bot)
-
-    await interaction.response.send_message(
-        f"🗑️ **{montant} pièces d'or** ont été retirées à {membre.mention} (Nouveau solde : **{nouveau_solde} pièces d'or**).",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="definir_or", description="[Admin] Fixer exactement le montant d'or d'un membre.")
-@app_commands.describe(membre="Membre concerné", montant="Nouveau solde exact en pièces d'or")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def definir_or(interaction: discord.Interaction, membre: discord.Member, montant: int):
-    if montant < 0:
-        await interaction.response.send_message("❌ Le montant ne peut pas être négatif.", ephemeral=True)
-        return
-
-    bot.user_money[membre.id] = montant
-    sauvegarder_donnees_globales(bot)
-    await interaction.response.send_message(
-        f"⚙️ Le solde de {membre.mention} a été fixé à **{montant} pièces d'or**.",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="work", description="Travailler pour gagner un peu d'or (toutes les 6h).")
-async def work(interaction: discord.Interaction):
-    user_id = interaction.user.id
-    maintenant = datetime.now()
-    if user_id in bot.dernier_work and maintenant < bot.dernier_work[user_id] + timedelta(hours=6):
-        restant = (bot.dernier_work[user_id] + timedelta(hours=6)) - maintenant
-        h, m = int(restant.total_seconds() // 3600), int((restant.total_seconds() % 3600) // 60)
-        await interaction.response.send_message(f"⏳ Tu es fatigué. Reviens dans {h}h et {m}min.", ephemeral=True)
-        return
-
-    bot.dernier_work[user_id] = maintenant
-    gain = random.randint(5, 25)
-    bot.user_money[user_id] = bot.user_money.get(user_id, 0) + gain
-    sauvegarder_donnees_globales(bot)
-
-    embed = discord.Embed(title="💼 Travail accompli !", description=f"Tu as gagné **{gain} pièces d'or** !", color=discord.Color.green())
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="pile_ou_face", description="Parier de l'or.")
-@app_commands.choices(choix=[app_commands.Choice(name="Pile", value="Pile"), app_commands.Choice(name="Face", value="Face")])
-async def pile_ou_face(interaction: discord.Interaction, choix: str, mise: int):
-    user_id = interaction.user.id
-    solde_actuel = bot.user_money.get(user_id, 0)
-    if mise <= 0 or solde_actuel < mise:
-        await interaction.response.send_message("❌ Mise invalide ou solde insuffisant.", ephemeral=True)
-        return
-
-    resultat = random.choice(["Pile", "Face"])
-    if choix == resultat:
-        bot.user_money[user_id] += mise
-        embed = discord.Embed(title="🎉 Gagné !", description=f"C'était **{resultat}** ! Tu gagnes +{mise} pièces.", color=discord.Color.green())
-    else:
-        bot.user_money[user_id] -= mise
-        embed = discord.Embed(title="😢 Perdu...", description=f"C'était **{resultat}**... Tu perds -{mise} pièces.", color=discord.Color.red())
-
-    sauvegarder_donnees_globales(bot)
-    await interaction.response.send_message(embed=embed)
-
-
-# ==========================================
-# 5. COMMANDES ADMIN DE LA BOUTIQUE (CRÉÉE PAR LES ADMINS PAR SERVEUR)
-# ==========================================
-
-@bot.tree.command(name="panneau_boutique", description="[Admin] Poster le message permanent avec le bouton de la boutique.")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def panneau_boutique(interaction: discord.Interaction):
-    if not interaction.guild:
-        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
-        return
-
-    boutique_serveur = bot.get_boutique(interaction.guild.id)
-    embed = discord.Embed(
-        title="Bienvenue dans la boutique officielle",
-        description="Ajoute des articles dans ton panier puis valide ta commande pour obtenir des rôles, coffres d'or et objets collectors !\n\nAppuie sur **🛒 Ouvrir la Boutique** ci-dessous.",
-        color=discord.Color.gold()
-    )
-    await interaction.channel.send(embed=embed, view=PanneauBoutiqueView(bot))
-
-    info_vide = (
-        "\n⚠️ Ta boutique est actuellement vide : utilise `/ajouter_objet_boutique` ou `/configuration` pour créer tes propres articles !"
-        if not boutique_serveur else ""
-    )
-    await interaction.response.send_message(
-        f"✅ Panneau permanent de la boutique installé dans ce salon !{info_vide}",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="ajouter_objet_boutique", description="[Admin] Créer un article dans le catalogue de la boutique de ce serveur.")
-@app_commands.describe(
-    nom="Nom de l'objet ou accessoire",
-    description="Description affichée dans la boutique",
-    prix="Prix en pièces d'or",
-    type_recompense="Choisis le type de récompense accordé à l'achat",
-    role_donne="Le rôle à donner (si rôle limité ou illimité)",
-    duree_valeur="Nombre de minutes, d'heures ou de jours (ex: 30, 2, 7)",
-    unite_duree="Choisis l'unité de temps (Minutes, Heures ou Jours)",
-    bonus_or="Montant d'or gagné (si Argent bonus)"
-)
-@app_commands.choices(
-    type_recompense=[
-        app_commands.Choice(name="♾️ Rôle à durée illimitée", value="role_illimite"),
-        app_commands.Choice(name="⏳ Rôle à durée limitée", value="role_limite"),
-        app_commands.Choice(name="🎒 Objet virtuel (Inventaire)", value="objet"),
-        app_commands.Choice(name="💰 Argent bonus", value="or")
-    ],
-    unite_duree=[
-        app_commands.Choice(name="Minutes", value="minutes"),
-        app_commands.Choice(name="Heures", value="heures"),
-        app_commands.Choice(name="Jours", value="jours")
-    ]
-)
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def ajouter_objet_boutique(
-    interaction: discord.Interaction,
-    nom: str,
-    description: str,
-    prix: int,
-    type_recompense: str,
-    role_donne: discord.Role = None,
-    duree_valeur: int = None,
-    unite_duree: str = "heures",
-    bonus_or: int = 0
-):
-    if not interaction.guild:
-        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
-        return
-
-    if prix <= 0:
-        await interaction.response.send_message("❌ Le prix doit être supérieur à 0.", ephemeral=True)
-        return
-
-    if type_recompense in ["role_illimite", "role_limite"] and not role_donne:
-        await interaction.response.send_message("❌ Tu dois sélectionner un rôle dans `role_donne` !", ephemeral=True)
-        return
-
-    duree_totale_minutes = None
-    duree_affichage = None
-
-    if type_recompense == "role_limite":
-        if not duree_valeur or duree_valeur <= 0:
-            await interaction.response.send_message("❌ Tu dois indiquer un nombre dans `duree_valeur` supérieur à 0 !", ephemeral=True)
-            return
-
-        if unite_duree == "minutes":
-            duree_totale_minutes = duree_valeur
-            duree_affichage = f"{duree_valeur} minute(s)"
-        elif unite_duree == "heures":
-            duree_totale_minutes = duree_valeur * 60
-            duree_affichage = f"{duree_valeur} heure(s)"
-        elif unite_duree == "jours":
-            duree_totale_minutes = duree_valeur * 1440
-            duree_affichage = f"{duree_valeur} jour(s)"
-
-    if type_recompense == "or" and bonus_or <= 0:
-        await interaction.response.send_message("❌ Tu dois indiquer un montant dans `bonus_or` supérieur à 0 !", ephemeral=True)
-        return
-
-    boutique_serveur = bot.get_boutique(interaction.guild.id)
-    boutique_serveur.append({
-        "nom": nom,
-        "description": description,
-        "prix": prix,
-        "promo_pourcent": 0,
-        "promo_expiration": None,
-        "type_recompense": type_recompense,
-        "role_id": role_donne.id if role_donne else None,
-        "duree_totale_minutes": duree_totale_minutes,
-        "duree_affichage": duree_affichage,
-        "bonus_or": bonus_or if type_recompense == "or" else 0
-    })
-    sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
-
-    resume = ""
-    if type_recompense == "role_illimite":
-        resume = f"♾️ Rôle illimité : {role_donne.mention}"
-    elif type_recompense == "role_limite":
-        resume = f"⏳ Rôle temporaire : {role_donne.mention} pendant **{duree_affichage}**"
-    elif type_recompense == "or":
-        resume = f"💰 Argent bonus : **{bonus_or} pièces d'or**"
-    else:
-        resume = "🎒 Objet virtuel"
-
-    await interaction.response.send_message(
-        f"✅ Article **#{len(boutique_serveur)} - {nom}** ajouté à la boutique de **{interaction.guild.name}** pour **{prix} pièces d'or** !\n**Récompense configurée :** {resume}",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="promo_boutique", description="[Admin] Appliquer une promotion temporaire ou illimitée sur un article.")
-@app_commands.describe(
-    numero="Numéro de l'article dans la boutique (1, 2, 3...)",
-    reduction_pourcent="Pourcentage de réduction (ex: 50 enlève la moitié du prix, 0 annule la promo)",
-    duree_valeur="Durée de la promo (laisser vide pour une promo illimitée)",
-    unite_duree="Unité de temps de la promo (Minutes, Heures ou Jours)"
-)
-@app_commands.choices(
-    unite_duree=[
-        app_commands.Choice(name="Minutes", value="minutes"),
-        app_commands.Choice(name="Heures", value="heures"),
-        app_commands.Choice(name="Jours", value="jours")
-    ]
-)
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def promo_boutique(
-    interaction: discord.Interaction,
-    numero: int,
-    reduction_pourcent: int,
-    duree_valeur: int = None,
-    unite_duree: str = "heures"
-):
-    if not interaction.guild:
-        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
-        return
-
-    boutique_serveur = bot.get_boutique(interaction.guild.id)
-    index = numero - 1
-    if not (0 <= index < len(boutique_serveur)):
-        await interaction.response.send_message("❌ Numéro d'article invalide.", ephemeral=True)
-        return
-
-    if not (0 <= reduction_pourcent <= 100):
-        await interaction.response.send_message("❌ La réduction doit être comprise entre **0%** (annuler) et **100%**.", ephemeral=True)
-        return
-
-    article = boutique_serveur[index]
-
-    if reduction_pourcent == 0:
-        article["promo_pourcent"] = 0
-        article["promo_expiration"] = None
-        sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
-        await interaction.response.send_message(
-            f"🔄 Promotion retirée sur **{article['nom']}**. Le prix est revenu à **{article['prix']} pièces d'or**.",
-            ephemeral=True
-        )
-        return
-
-    expiration = None
-    texte_duree = "durée illimitée"
-    if duree_valeur is not None:
-        if duree_valeur <= 0:
-            await interaction.response.send_message("❌ La durée de la promo doit être supérieure à 0.", ephemeral=True)
-            return
-        if unite_duree == "minutes":
-            expiration = datetime.now() + timedelta(minutes=duree_valeur)
-            texte_duree = f"**{duree_valeur} minute(s)**"
-        elif unite_duree == "heures":
-            expiration = datetime.now() + timedelta(hours=duree_valeur)
-            texte_duree = f"**{duree_valeur} heure(s)**"
-        elif unite_duree == "jours":
-            expiration = datetime.now() + timedelta(days=duree_valeur)
-            texte_duree = f"**{duree_valeur} jour(s)**"
-
-    article["promo_pourcent"] = reduction_pourcent
-    article["promo_expiration"] = expiration
-    sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
-    prix_final = calculer_prix_final(article, bot.boutiques_serveurs)
-    montant_enleve = article["prix"] - prix_final
-
-    await interaction.response.send_message(
-        f"🔥 Promotion de **-{reduction_pourcent}%** (-{montant_enleve} or) appliquée sur **{article['nom']}** pendant {texte_duree} !\n"
-        f"Prix temporaire : ~~{article['prix']}~~ ➔ **{prix_final} pièces d'or** (reviendra à {article['prix']} or automatiquement après).",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="supprimer_objet_boutique", description="[Admin] Supprimer un article de la boutique de ce serveur.")
-@app_commands.describe(numero="Numéro de l'article à retirer")
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def supprimer_objet_boutique(interaction: discord.Interaction, numero: int):
-    if not interaction.guild:
-        await interaction.response.send_message("❌ Utilise cette commande sur un serveur.", ephemeral=True)
-        return
-
-    boutique_serveur = bot.get_boutique(interaction.guild.id)
-    index = numero - 1
-    if 0 <= index < len(boutique_serveur):
-        objet_retire = boutique_serveur.pop(index)
-        sauvegarder_boutiques_serveurs(bot.boutiques_serveurs)
-        await interaction.response.send_message(f"🗑️ L'article **{objet_retire['nom']}** a été retiré de la boutique.", ephemeral=True)
-    else:
-        await interaction.response.send_message("❌ Numéro d'article invalide.", ephemeral=True)
+    await interaction.response.send_message(embed=embed, view=SoldeActionsView(bot))
 
 
 @bot.tree.error
