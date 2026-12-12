@@ -8,13 +8,13 @@ import uuid
 import unicodedata
 from datetime import datetime, timedelta
 
-DISCORD_TOKEN=os.getenv("DISCORD_TOKEN")
-GROQ_API_KEY=os.getenv("GROQ_API_KEY")
-
 try:
     from groq import AsyncGroq
 except ImportError:
     AsyncGroq = None
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -259,8 +259,7 @@ class MarcoBot(commands.Bot):
             self.ia_active_serveurs
         ) = charger_config_serveurs()
 
-        # Client Groq IA (optionnel selon GROQ_API_KEY)
-        groq_key = os.getenv("GROQ_API_KEY")
+        groq_key = GROQ_API_KEY or os.getenv("GROQ_API_KEY")
         self.groq_client = AsyncGroq(api_key=groq_key) if (AsyncGroq and groq_key) else None
 
         # Paniers par membre et serveur : {(guild_id, user_id): {nom_article: quantite}}
@@ -1695,7 +1694,7 @@ def get_quiz_channel(guild, fallback_channel):
 
 async def generer_reponse_ia(message: discord.Message):
     if not bot.groq_client:
-        await message.reply("⚠️ L'IA n'est pas encore activée (ajoute `GROQ_API_KEY` dans ton fichier `.env`).")
+        await message.reply("⚠️ L'IA n'est pas encore activée (ajoute `GROQ_API_KEY` dans l'environnement du bot).")
         return
 
     contenu_propre = message.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
@@ -1998,8 +1997,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         await interaction.response.send_message("❌ Accès refusé : cette commande est réservée aux administrateurs.", ephemeral=True)
 
 
-TOKEN = os.getenv("DISCORD_TOKEN")
-if TOKEN:
-    bot.run(TOKEN)
+if DISCORD_TOKEN:
+    bot.run(DISCORD_TOKEN)
 else:
     print("Erreur : Token introuvable.")
