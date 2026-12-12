@@ -8,6 +8,9 @@ import uuid
 import unicodedata
 from datetime import datetime, timedelta
 
+DISCORD_TOKEN=os.getenv("DISCORD_TOKEN")
+GROQ_API_KEY=gsk_ta_cle_groq_ici
+
 try:
     from groq import AsyncGroq
 except ImportError:
