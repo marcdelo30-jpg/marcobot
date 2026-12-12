@@ -988,7 +988,6 @@ def generer_embed_configuration(bot_instance, guild: discord.Guild, onglet: str 
         )
         return embed
 
-    # Onglet par défaut : "salons"
     return discord.Embed(
         title="⚙️ Configuration complète de marcobot • 📢 Salons & IA",
         description=(
@@ -1710,7 +1709,7 @@ async def generer_reponse_ia(message: discord.Message):
     try:
         async with message.channel.typing():
             completion = await bot.groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model="llama-3.1-8b-instant",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": contenu_propre}
