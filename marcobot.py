@@ -439,6 +439,41 @@ def est_quete_validee(bot_instance, user_id, quete):
     return False
 
 
+def construire_ticket_embed(guild: discord.Guild, user: discord.Member, lignes_ticket: list, total_paye: int, nouveau_solde: int, details_livraison: list) -> discord.Embed:
+    """Construit un ticket de caisse détaillé façon magasin à envoyer en MP."""
+    num_commande = f"CMD-{uuid.uuid4().hex[:8].upper()}"
+    maintenant_str = datetime.now().strftime("%d/%m/%Y à %H:%M")
+
+    embed = discord.Embed(
+        title="🧾 Ticket de caisse • Commande validée",
+        description=(
+            f"**Boutique :** {guild.name}\n"
+            f"**Client :** {user.mention}\n"
+            f"**N° de ticket :** `{num_commande}`\n"
+            f"**Date :** {maintenant_str}\n"
+            "━━━━━━━━━━━━━━━━━━━━━━"
+        ),
+        color=discord.Color.gold()
+    )
+
+    embed.add_field(
+        name="🛍️ Articles achetés",
+        value="\n".join(lignes_ticket) if lignes_ticket else "• Aucun article",
+        inline=False
+    )
+
+    embed.add_field(
+        name="📦 Livraison & effets",
+        value="\n".join(f"• {d}" for d in details_livraison) if details_livraison else "• Livraison effectuée",
+        inline=False
+    )
+
+    embed.add_field(name="💳 Total payé", value=f"**🪙 {total_paye} or**", inline=True)
+    embed.add_field(name="💰 Nouveau solde", value=f"**🪙 {nouveau_solde} or**", inline=True)
+    embed.set_footer(text="Merci pour ton achat ! Conserve ce ticket comme justificatif.")
+    return embed
+
+
 # ==========================================
 # MODALS & SÉLECTEURS TOUT-EN-UN POUR /configuration
 # ==========================================
@@ -1237,7 +1272,7 @@ class ConfigurationView(discord.ui.View):
 
 
 # ==========================================
-# VUES DE LA BOUTIQUE & PANIER FAÇON AMAZON
+# VUES DE LA BOUTIQUE & PANIER FAÇON AMAZON + TICKET MP
 # ==========================================
 
 def trouver_article_par_nom(boutique_serveur: list, nom_article: str):
@@ -1439,12 +1474,16 @@ class BoutiqueEtPanierView(discord.ui.View):
         boutique_serveur = self.bot_instance.get_boutique(self.guild_id)
         total_a_payer = 0
         items_a_livrer = []
+        lignes_ticket = []
 
         for nom_art, qte in panier.items():
             art = trouver_article_par_nom(boutique_serveur, nom_art)
             if art and qte > 0:
-                total_a_payer += calculer_prix_final(art, self.bot_instance.boutiques_serveurs) * qte
+                prix_unitaire = calculer_prix_final(art, self.bot_instance.boutiques_serveurs)
+                sous_total = prix_unitaire * qte
+                total_a_payer += sous_total
                 items_a_livrer.append((art, qte))
+                lignes_ticket.append(f"• **x{qte}** {art['nom']} — *{prix_unitaire} or/u* ➔ **🪙 {sous_total} or**")
 
         if not items_a_livrer:
             panier.clear()
@@ -1503,10 +1542,32 @@ class BoutiqueEtPanierView(discord.ui.View):
         panier.clear()
         sauvegarder_donnees_globales(self.bot_instance)
 
+        nouveau_solde = self.bot_instance.user_money[user_id]
+        ticket_embed = construire_ticket_embed(
+            guild=interaction.guild,
+            user=interaction.user,
+            lignes_ticket=lignes_ticket,
+            total_paye=total_a_payer,
+            nouveau_solde=nouveau_solde,
+            details_livraison=details_livraison
+        )
+
+        mp_envoye = False
+        try:
+            await interaction.user.send(embed=ticket_embed)
+            mp_envoye = True
+        except (discord.Forbidden, discord.HTTPException):
+            mp_envoye = False
+
         embeds = construire_embeds_boutique_et_panier(self.bot_instance, interaction.guild, interaction.user)
         resume_txt = "\n".join(f"• {d}" for d in details_livraison) if details_livraison else "• Articles ajoutés"
+        statut_mp = "📩 Ton **ticket de caisse** t'a été envoyé en MP !" if mp_envoye else "⚠️ Je n'ai pas pu t'envoyer le ticket en MP (vérifie que tes messages privés sont ouverts)."
+
         await interaction.response.edit_message(embeds=embeds, view=self)
-        await interaction.followup.send(f"🎉 **Commande validée !** (**🪙 {total_a_payer} or**)\n{resume_txt}", ephemeral=True)
+        await interaction.followup.send(
+            f"🎉 **Commande validée !** (**🪙 {total_a_payer} or**)\n{resume_txt}\n\n{statut_mp}",
+            ephemeral=True
+        )
 
     @discord.ui.button(label="➖ Retirer un article", style=discord.ButtonStyle.secondary, row=1)
     async def btn_retirer_article(self, interaction: discord.Interaction, button: discord.ui.Button):
