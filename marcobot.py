@@ -25,6 +25,8 @@ FICHIER_CONFIG = "config_serveurs.json"
 FICHIER_BOUTIQUES = "boutiques_serveurs.json"
 FICHIER_DONNEES = "donnees_marcobot.json"
 
+DELAI_REMBOURSEMENT_HEURES = 24
+
 
 # ==========================================
 # NORMALISATION DE TEXTE POUR LE QUIZ CHAT
@@ -167,9 +169,20 @@ def sauvegarder_donnees_globales(bot_instance):
         for (uid, qid), dt in bot_instance.dernieres_quetes.items()
     }
 
+    historique_serialise = {}
+    for uid, achats in bot_instance.historique_achats.items():
+        liste_achats = []
+        for achat in achats:
+            copie = dict(achat)
+            if isinstance(copie.get("date"), datetime):
+                copie["date"] = copie["date"].isoformat()
+            liste_achats.append(copie)
+        historique_serialise[str(uid)] = liste_achats
+
     data = {
         "user_money": {str(uid): montant for uid, montant in bot_instance.user_money.items()},
         "user_inventories": {str(uid): inv for uid, inv in bot_instance.user_inventories.items()},
+        "historique_achats": historique_serialise,
         "quetes_list": quetes_serialisees,
         "quiz_list": bot_instance.quiz_list,
         "cartes_list": bot_instance.cartes_list,
@@ -280,6 +293,19 @@ class MarcoBot(commands.Bot):
             int(uid): inv
             for uid, inv in donnees.get("user_inventories", {}).items()
         }
+
+        self.historique_achats = {}
+        for uid_str, achats in donnees.get("historique_achats", {}).items():
+            liste_propre = []
+            for achat in achats:
+                copie = dict(achat)
+                if isinstance(copie.get("date"), str):
+                    try:
+                        copie["date"] = datetime.fromisoformat(copie["date"])
+                    except ValueError:
+                        copie["date"] = datetime.now()
+                liste_propre.append(copie)
+            self.historique_achats[int(uid_str)] = liste_propre
 
         self.dernier_tirage = {}
         for uid, iso_str in donnees.get("dernier_tirage", {}).items():
@@ -470,8 +496,21 @@ def construire_ticket_embed(guild: discord.Guild, user: discord.Member, lignes_t
 
     embed.add_field(name="💳 Total payé", value=f"**🪙 {total_paye} or**", inline=True)
     embed.add_field(name="💰 Nouveau solde", value=f"**🪙 {nouveau_solde} or**", inline=True)
-    embed.set_footer(text="Merci pour ton achat ! Conserve ce ticket comme justificatif.")
+    embed.set_footer(text=f"Remboursement possible sous {DELAI_REMBOURSEMENT_HEURES}h via /solde.")
     return embed
+
+
+def get_achats_remboursables(bot_instance, user_id: int, guild_id: int = None) -> list:
+    """Retourne les achats du membre encore dans le délai de remboursement."""
+    limite = datetime.now() - timedelta(hours=DELAI_REMBOURSEMENT_HEURES)
+    achats = bot_instance.historique_achats.get(user_id, [])
+    eligibles = []
+    for achat in achats:
+        date_achat = achat.get("date")
+        if isinstance(date_achat, datetime) and date_achat >= limite:
+            if guild_id is None or achat.get("guild_id") == guild_id:
+                eligibles.append(achat)
+    return eligibles
 
 
 # ==========================================
@@ -1482,7 +1521,7 @@ class BoutiqueEtPanierView(discord.ui.View):
                 prix_unitaire = calculer_prix_final(art, self.bot_instance.boutiques_serveurs)
                 sous_total = prix_unitaire * qte
                 total_a_payer += sous_total
-                items_a_livrer.append((art, qte))
+                items_a_livrer.append((art, qte, prix_unitaire))
                 lignes_ticket.append(f"• **x{qte}** {art['nom']} — *{prix_unitaire} or/u* ➔ **🪙 {sous_total} or**")
 
         if not items_a_livrer:
@@ -1501,8 +1540,9 @@ class BoutiqueEtPanierView(discord.ui.View):
 
         self.bot_instance.user_money[user_id] = solde_actuel - total_a_payer
         details_livraison = []
+        self.bot_instance.historique_achats.setdefault(user_id, [])
 
-        for art, qte in items_a_livrer:
+        for art, qte, prix_unitaire in items_a_livrer:
             type_rec = art.get("type_recompense", "objet")
             if type_rec in ["role_illimite", "role_limite"] and art.get("role_id"):
                 role = interaction.guild.get_role(art["role_id"])
@@ -1535,6 +1575,15 @@ class BoutiqueEtPanierView(discord.ui.View):
                     "rarete": "Boutique",
                     "description": art["description"],
                     "image": "https://images.unsplash.com/photo-1513151233558-d860c5398176?w=500"
+                })
+                self.bot_instance.historique_achats[user_id].append({
+                    "id": uuid.uuid4().hex[:8].upper(),
+                    "guild_id": interaction.guild.id,
+                    "nom": art["nom"],
+                    "prix_paye": prix_unitaire,
+                    "type_recompense": type_rec,
+                    "role_id": art.get("role_id"),
+                    "date": datetime.now()
                 })
                 if type_rec == "objet":
                     details_livraison.append(f"🎒 {art['nom']}")
@@ -1604,8 +1653,100 @@ class PanneauBoutiqueView(discord.ui.View):
 
 
 # ==========================================
-# BOUTONS JOUEURS INTÉGRÉS À /solde (WORK, CASINO, CARTES, INVENTAIRE, TOP OR)
+# REMBOURSEMENT & BOUTONS JOUEURS INTÉGRÉS À /solde
 # ==========================================
+
+class RemboursementSelect(discord.ui.Select):
+    def __init__(self, bot_instance, user_id: int, guild_id: int, achats_eligibles: list):
+        self.bot_instance = bot_instance
+        self.user_id = user_id
+        self.guild_id = guild_id
+        self.achats_eligibles = achats_eligibles
+
+        options = []
+        for idx, achat in enumerate(achats_eligibles[:25]):
+            prix = achat.get("prix_paye", 0)
+            date_str = achat["date"].strftime("%d/%m %H:%M") if isinstance(achat.get("date"), datetime) else ""
+            options.append(
+                discord.SelectOption(
+                    label=f"Rembourser {achat['nom']} (+{prix} or)"[:100],
+                    description=f"Acheté le {date_str} • #{achat.get('id', idx + 1)}"[:100],
+                    value=str(idx),
+                    emoji="↩️"
+                )
+            )
+
+        super().__init__(placeholder="Choisis l'achat à te faire rembourser...", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        idx = int(self.values[0])
+        if not (0 <= idx < len(self.achats_eligibles)):
+            await interaction.response.edit_message(content="❌ Cet achat n'est plus disponible au remboursement.", view=None)
+            return
+
+        achat_cible = self.achats_eligibles[idx]
+        historique = self.bot_instance.historique_achats.get(self.user_id, [])
+        if achat_cible not in historique:
+            await interaction.response.edit_message(content="❌ Cet achat a déjà été remboursé.", view=None)
+            return
+
+        limite = datetime.now() - timedelta(hours=DELAI_REMBOURSEMENT_HEURES)
+        if not (isinstance(achat_cible.get("date"), datetime) and achat_cible["date"] >= limite):
+            await interaction.response.edit_message(
+                content=f"❌ Le délai de remboursement de **{DELAI_REMBOURSEMENT_HEURES}h** est dépassé pour cet achat.",
+                view=None
+            )
+            return
+
+        historique.remove(achat_cible)
+
+        inventaire = self.bot_instance.user_inventories.get(self.user_id, [])
+        for i_inv, item_inv in enumerate(inventaire):
+            if item_inv.get("nom") == achat_cible.get("nom"):
+                inventaire.pop(i_inv)
+                break
+
+        role_retire_msg = None
+        if achat_cible.get("role_id") and interaction.guild and isinstance(interaction.user, discord.Member):
+            role = interaction.guild.get_role(achat_cible["role_id"])
+            if role and role in interaction.user.roles:
+                try:
+                    await interaction.user.remove_roles(role, reason="Remboursement boutique")
+                    role_retire_msg = f"Rôle **{role.name}** retiré."
+                except discord.Forbidden:
+                    role_retire_msg = f"Rôle **{role.name}** non retiré (permission manquante)."
+
+        montant_rembourse = int(achat_cible.get("prix_paye", 0))
+        self.bot_instance.user_money[self.user_id] = self.bot_instance.user_money.get(self.user_id, 0) + montant_rembourse
+        sauvegarder_donnees_globales(self.bot_instance)
+
+        nouveau_solde = self.bot_instance.user_money[self.user_id]
+        embed_avoir = discord.Embed(
+            title="↩️ Confirmation de remboursement",
+            description=(
+                f"**Article :** {achat_cible['nom']}\n"
+                f"**Montant remboursé :** **+🪙 {montant_rembourse} or**\n"
+                f"**Nouveau solde :** **🪙 {nouveau_solde} or**"
+                + (f"\n**Note :** {role_retire_msg}" if role_retire_msg else "")
+            ),
+            color=discord.Color.green()
+        )
+        try:
+            await interaction.user.send(embed=embed_avoir)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+        await interaction.response.edit_message(
+            content=f"✅ Remboursement effectué : **+🪙 {montant_rembourse} or** pour **{achat_cible['nom']}** (nouveau solde : **🪙 {nouveau_solde} or**).",
+            view=None
+        )
+
+
+class RemboursementView(discord.ui.View):
+    def __init__(self, bot_instance, user_id: int, guild_id: int, achats_eligibles: list):
+        super().__init__(timeout=90.0)
+        self.add_item(RemboursementSelect(bot_instance, user_id, guild_id, achats_eligibles))
+
 
 class PileOuFaceModal(discord.ui.Modal, title="🪙 Parier au Pile ou Face"):
     choix = discord.ui.TextInput(label="Ton choix ('Pile' ou 'Face')", placeholder="Pile", max_length=10)
@@ -1703,6 +1844,23 @@ class SoldeActionsView(discord.ui.View):
         for idx, c in enumerate(user_inv[:25], start=1):
             embed.add_field(name=f"#{idx} - {c['nom']} ({c['rarete']})", value=c['description'], inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="↩️ Remboursement", style=discord.ButtonStyle.red, row=1)
+    async def btn_remboursement(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild_id = interaction.guild.id if interaction.guild else None
+        eligibles = get_achats_remboursables(self.bot_instance, interaction.user.id, guild_id=guild_id)
+        if not eligibles:
+            await interaction.response.send_message(
+                f"❌ Aucun achat éligible au remboursement (délai : **{DELAI_REMBOURSEMENT_HEURES}h**).",
+                ephemeral=True
+            )
+            return
+        view = RemboursementView(self.bot_instance, interaction.user.id, guild_id, eligibles)
+        await interaction.response.send_message(
+            f"↩️ Sélectionne l'achat à rembourser (délai : **{DELAI_REMBOURSEMENT_HEURES}h**) :",
+            view=view,
+            ephemeral=True
+        )
 
     @discord.ui.button(label="🏆 Classement Or", style=discord.ButtonStyle.secondary, row=1)
     async def btn_top_or(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2067,13 +2225,13 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
 
 
 # 5. /solde
-@bot.tree.command(name="solde", description="Voir ton solde, travailler, jouer, tirer une carte ou voir ton inventaire.")
+@bot.tree.command(name="solde", description="Voir ton solde, travailler, jouer, tirer une carte, voir ton inventaire ou demander un remboursement.")
 async def solde(interaction: discord.Interaction, membre: discord.Member = None):
     cible = membre or interaction.user
     or_actuel = bot.user_money.get(cible.id, 0)
     embed = discord.Embed(
         title=f"💰 Portefeuille de {cible.display_name}",
-        description=f"**{or_actuel} pièces d'or**\n\nUtilise les boutons ci-dessous pour travailler, parier, tirer ta carte quotidienne ou ouvrir ton inventaire :",
+        description=f"**{or_actuel} pièces d'or**\n\nUtilise les boutons ci-dessous pour travailler, parier, tirer ta carte quotidienne, ouvrir ton inventaire ou te faire rembourser :",
         color=discord.Color.gold()
     )
     await interaction.response.send_message(embed=embed, view=SoldeActionsView(bot))
