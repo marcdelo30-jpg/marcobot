@@ -2225,7 +2225,8 @@ async def quiz(interaction: discord.Interaction, numero: int = None, role_a_ment
 
 
 # 5. /solde
-@bot.tree.command(name="solde", description="Voir ton solde, travailler, jouer, tirer une carte, voir ton inventaire ou demander un remboursement.")
+# 5. /solde
+@bot.tree.command(name="solde", description="Solde, travail, casino, cartes, inventaire et remboursements.")
 async def solde(interaction: discord.Interaction, membre: discord.Member = None):
     cible = membre or interaction.user
     or_actuel = bot.user_money.get(cible.id, 0)
